@@ -665,7 +665,7 @@ func (s *Session) PromptMessages(ctx context.Context, msgs []llm.Message) iter.S
 // completion, and returns the assistant's final text (FR-07.4).
 func Run(ctx context.Context, opts Options, input string) (string, error) {
 	s := NewSession(opts)
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	var text string
 	var rerr error
 	for ev, err := range s.Prompt(ctx, input) {

@@ -24,8 +24,9 @@ jobs:
 
       - name: Build binaries
         run: |
-          go build -trimpath ./cmd/norma
-          go build -trimpath ./cmd/agentcore
+          mkdir -p bin
+          go build -trimpath -o bin/norma ./cmd/norma
+          go build -trimpath -o bin/agentcore ./cmd/agentcore
 
       - name: Run contract & parity tests with race detector
         run: make test-contracts
@@ -44,7 +45,7 @@ jobs:
           cache: true
 
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v7
         with:
           version: v2.1.6
 

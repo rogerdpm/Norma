@@ -724,7 +724,7 @@ func (c *SurfaceCollector) AddQuestion(question string, options []QuestionOption
 		sid = fmt.Sprintf("qa_%s_%d", c.runID, c.qaCount)
 	}
 	if c.createdSurfaceIDs[sid] {
-		return "", fmt.Errorf("A2UI error: surfaceId %q was already created earlier in this run. Use a new surfaceId.", sid)
+		return "", fmt.Errorf("A2UI error: surfaceId %q was already created earlier in this run; use a new surfaceId", sid)
 	}
 
 	children := []string{"q_text"}
@@ -874,7 +874,7 @@ func (c *SurfaceCollector) AddSurface(ops []map[string]any, components []map[str
 		return "", fmt.Errorf("A2UI validation error: %w", err)
 	}
 	if hasCreate && c.createdSurfaceIDs[sid] {
-		return "", fmt.Errorf("A2UI error: surfaceId '%s' was already created earlier in this run. Use a new surfaceId.", sid)
+		return "", fmt.Errorf("A2UI error: surfaceId '%s' was already created earlier in this run; use a new surfaceId", sid)
 	}
 	if hasCreate {
 		c.createdSurfaceIDs[sid] = true

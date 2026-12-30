@@ -57,4 +57,3 @@ func TestShellDispatchNotificationHasNoOutput(t *testing.T) {
 	}
 	t.Fatal("expected dispatch notification")
 }
-

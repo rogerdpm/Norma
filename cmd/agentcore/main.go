@@ -102,12 +102,12 @@ func main() {
 			return
 		}
 		line := strings.TrimSpace(in.Text())
-		switch {
-		case line == "":
+		switch line {
+		case "":
 			continue
-		case line == "/exit" || line == "/quit":
+		case "/exit", "/quit":
 			return
-		case line == "/reset":
+		case "/reset":
 			sess.Reset()
 			fmt.Println("(history cleared)")
 		default:

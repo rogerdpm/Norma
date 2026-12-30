@@ -252,7 +252,7 @@ func (p *ddgsProvider) Search(ctx context.Context, query string, limit int) ([]S
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusAccepted || resp.StatusCode == http.StatusTooManyRequests {
 		return nil, fmt.Errorf("DuckDuckGo is rate-limiting (HTTP %d); try again later or switch backend", resp.StatusCode)
 	}
@@ -362,9 +362,9 @@ func (p *braveProvider) Search(ctx context.Context, query string, limit int) ([]
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Brave Search returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("brave search returned HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
 		Web struct {
@@ -428,9 +428,9 @@ func (p *tavilyProvider) Search(ctx context.Context, query string, limit int) ([
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Tavily Search returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("tavily search returned HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
 		Results []struct {
@@ -506,17 +506,17 @@ func (p *keenableProvider) Search(ctx context.Context, query string, limit int) 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusTooManyRequests {
 		// Keyless calls are rate-limited per IP; pass Retry-After through so
 		// the caller (and the model) knows when to try again.
 		if ra := strings.TrimSpace(resp.Header.Get("Retry-After")); ra != "" {
-			return nil, fmt.Errorf("Keenable Search rate limited (HTTP 429), Retry-After: %s", ra)
+			return nil, fmt.Errorf("keenable search rate limited (HTTP 429), Retry-After: %s", ra)
 		}
-		return nil, fmt.Errorf("Keenable Search rate limited (HTTP 429)")
+		return nil, fmt.Errorf("keenable search rate limited (HTTP 429)")
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("Keenable Search returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("keenable search returned HTTP %d", resp.StatusCode)
 	}
 	var payload struct {
 		Results []struct {
@@ -628,7 +628,7 @@ func (p *deepseekProvider) Search(ctx context.Context, query string, limit int) 
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("DeepSeek search returned HTTP %d: %s", resp.StatusCode, truncate(strings.TrimSpace(string(raw)), 300))

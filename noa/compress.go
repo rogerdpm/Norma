@@ -391,8 +391,8 @@ func buildBlock(req CompressRange, r ResolvedRange, state *CompressionState, in 
 		sort.Strings(hitProtected)
 		if len(direct) == 0 && len(consumedBlocks) == 0 {
 			return CompressionBlock{}, nil, warnings, surviving, fmt.Errorf(
-				"Range is entirely within the protected zone (the last %d messages and/or the most recent user message): %s. "+
-					"Adjust startId/endId to older messages.",
+				"range is entirely within the protected zone (the last %d messages and/or the most recent user message): %s; "+
+					"adjust startId/endId to older messages",
 				cfg.PreserveRecentMessages, strings.Join(hitProtected, ", "))
 		}
 		warnings = append(warnings, fmt.Sprintf(
@@ -410,9 +410,9 @@ func buildBlock(req CompressRange, r ResolvedRange, state *CompressionState, in 
 		}
 		if len(direct) == 0 && len(consumedBlocks) == 0 {
 			return CompressionBlock{}, nil, warnings, surviving, fmt.Errorf(
-				"Range would split a turn at the protected-zone boundary: a visible tool-call must keep its reasoning run " +
-					"(strict-echo providers reject a rebuilt request that lost it). Shrink the range to end before the turn starts, " +
-					"or wait until the whole turn ages out of the protected zone.")
+				"range would split a turn at the protected-zone boundary: a visible tool-call must keep its reasoning run " +
+					"(strict-echo providers reject a rebuilt request that lost it); shrink the range to end before the turn starts, " +
+					"or wait until the whole turn ages out of the protected zone")
 		}
 		warnings = append(warnings, fmt.Sprintf(
 			"Withdrew %d message(s) to keep turn(s) intact (a visible tool-call would have lost its reasoning run).",
@@ -422,8 +422,8 @@ func buildBlock(req CompressRange, r ResolvedRange, state *CompressionState, in 
 	// (7) Everything in the range is already covered.
 	if r.Kind != BoundaryBlock && len(direct) == 0 && len(consumedBlocks) > 0 {
 		return CompressionBlock{}, nil, warnings, surviving, fmt.Errorf(
-			"Range contains no new content — it is already covered by blocks %s..%s. "+
-				"To consolidate them, pass their block ids as startId/endId instead.",
+			"range contains no new content — it is already covered by blocks %s..%s; "+
+				"to consolidate them, pass their block ids as startId/endId instead",
 			consumedBlocks[0].BlockID, consumedBlocks[len(consumedBlocks)-1].BlockID)
 	}
 
@@ -432,8 +432,8 @@ func buildBlock(req CompressRange, r ResolvedRange, state *CompressionState, in 
 	if IsTerminalRewrite(tier, len(direct), cfg) {
 		maxT := cfg.Tiers.MaxTier
 		return CompressionBlock{}, nil, warnings, surviving, fmt.Errorf(
-			"Tier %d is the terminal layer — re-summarizing T%d blocks into another T%d block reclaims nothing. "+
-				"Compress a lower tier, or include new uncompressed messages in the range.", maxT, maxT, maxT)
+			"tier %d is the terminal layer — re-summarizing T%d blocks into another T%d block reclaims nothing; "+
+				"compress a lower tier, or include new uncompressed messages in the range", maxT, maxT, maxT)
 	}
 
 	// (9) Summary validation.
@@ -496,11 +496,11 @@ func buildBlock(req CompressRange, r ResolvedRange, state *CompressionState, in 
 func validateSummary(req CompressRange, cfg Config, directCount, consumedCount int) error {
 	s := strings.TrimSpace(req.Summary)
 	if s == "" {
-		return fmt.Errorf("Summary is empty — provide a meaningful summary of the compressed range.")
+		return fmt.Errorf("summary is empty — provide a meaningful summary of the compressed range")
 	}
 	n := jsLen(s)
 	if n < cfg.Compress.MinSummaryLength {
-		return fmt.Errorf("Summary too short (%d chars, min %d). A summary this brief cannot stand in for the content it replaces.",
+		return fmt.Errorf("summary too short (%d chars, min %d); a summary this brief cannot stand in for the content it replaces",
 			n, cfg.Compress.MinSummaryLength)
 	}
 	maxChars := cfg.Compress.MaxSummaryLength
@@ -508,11 +508,11 @@ func validateSummary(req CompressRange, cfg Config, directCount, consumedCount i
 		maxChars = *req.SummaryMaxChars
 	}
 	if n > maxChars {
-		return fmt.Errorf("Summary too long (%d chars, max %d). Strip noise — keep critical paths, decisions, errors, and code references. "+
-			"Or pass summaryMaxChars to increase the limit — don't lose critical info just to fit.", n, maxChars)
+		return fmt.Errorf("summary too long (%d chars, max %d); strip noise — keep critical paths, decisions, errors, and code references; "+
+			"or pass summaryMaxChars to increase the limit — don't lose critical info just to fit", n, maxChars)
 	}
 	if directCount == 0 && consumedCount == 0 {
-		return fmt.Errorf("Range contains no compressible messages — all are already covered by active blocks or protected.")
+		return fmt.Errorf("range contains no compressible messages — all are already covered by active blocks or protected")
 	}
 	return nil
 }

@@ -78,7 +78,7 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 		System:        buildAnthropicSystem(req),
 	}
 	for _, t := range req.Tools {
-		body.Tools = append(body.Tools, anthropicTool{Name: t.Name, Description: t.Description, InputSchema: t.InputSchema})
+		body.Tools = append(body.Tools, anthropicTool(t))
 	}
 	if thinkingType != "" {
 		body.Thinking = &anthropicThinking{Type: thinkingType}
@@ -174,7 +174,7 @@ func (p *anthropicProvider) Stream(ctx context.Context, req CompletionRequest) i
 			yield(StreamEvent{}, err)
 			return
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		scan := newSSEScanner(resp.Body)
 		for {
 			_, data, serr := scan.next()
@@ -211,7 +211,7 @@ func (p *anthropicProvider) Complete(ctx context.Context, req CompletionRequest)
 	if err != nil {
 		return Message{}, "", Usage{}, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	raw, err := readBody(resp.Body, maxResponseBytes)
 	if err != nil {
 		return Message{}, "", Usage{}, err

@@ -2,7 +2,8 @@ version: "2"
 
 run:
   timeout: 5m
-  tests: false
+  # Include tests so unused does not flag helpers only referenced from _test.go.
+  tests: true
 
 linters:
   default: none
@@ -20,11 +21,24 @@ linters:
       confidence: medium
       excludes:
         - G104
+        # Agent tooling intentionally launches configured commands and reads/writes
+        # workspace paths; dedicated gosec CI covers high-severity findings.
+        - G204
+        - G301
+        - G304
+        - G306
+        - G115
     govet:
       enable-all: true
       disable:
         - fieldalignment
         - shadow
+    staticcheck:
+      checks:
+        - all
+        # Mid-tuple error returns keep stream/complete signatures aligned with the
+        # turn loop; reordering would be a broad, behaviour-adjacent refactor.
+        - "-ST1008"
   exclusions:
     generated: lax
     paths:

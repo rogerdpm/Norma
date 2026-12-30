@@ -34,7 +34,7 @@ func ParseBoundary(s string) (boundaryRef, bool) {
 	}
 	if id, ok := ParseBlockID(s); ok {
 		var n int
-		fmt.Sscanf(id, "b%d", &n)
+		_, _ = fmt.Sscanf(id, "b%d", &n)
 		return boundaryRef{kind: BoundaryBlock, raw: id, num: n}, true
 	}
 	return boundaryRef{}, false

@@ -196,7 +196,7 @@ func TestApplyCompressionSummaryValidation(t *testing.T) {
 		maxChar *int
 		want    string
 	}{
-		{"empty", "", nil, "Summary is empty"},
+		{"empty", "", nil, "summary is empty"},
 		{"too short", "brief", nil, "too short"},
 		{"too long", strings.Repeat("x", 25000), nil, "too long"},
 	}

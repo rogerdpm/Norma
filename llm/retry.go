@@ -56,11 +56,11 @@ func doStream(ctx context.Context, cfg Config, url string, body []byte, setHeade
 				return nil, err
 			}
 			data, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBytes))
-			resp.Body.Close()
+			_ = resp.Body.Close()
 			return nil, fmt.Errorf("%s: status %d: %s", errPrefix, resp.StatusCode, strings.TrimSpace(string(data)))
 		}
 		if resp != nil {
-			resp.Body.Close()
+			_ = resp.Body.Close()
 		}
 		if !backoffSleep(ctx, cfg.retryDelay(attempt)) {
 			return nil, ctx.Err() // context cancelled during backoff

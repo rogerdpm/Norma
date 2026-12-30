@@ -377,7 +377,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 					break
 				}
 			}
-			resp.Body.Close()
+			_ = resp.Body.Close()
 
 			if consumerStopped {
 				return
@@ -425,7 +425,7 @@ func (p *openaiProvider) Complete(ctx context.Context, req CompletionRequest) (M
 			return Message{}, "", Usage{}, err
 		}
 		raw, rerr := readBody(resp.Body, maxResponseBytes)
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if rerr != nil {
 			return Message{}, "", Usage{}, rerr
 		}
