@@ -189,6 +189,9 @@ func (t *TopologyHeartbeat) sendOnce(ctx context.Context) {
 	if len(hostname) > 255 {
 		hostname = hostname[:255]
 	}
+	// lease_seconds is retained for agent_harnesses parity. sf-api currently
+	// ignores the field on POST /internal/v1/topology/heartbeat; leaving it is
+	// harmless and keeps payloads aligned with the Python harnesses.
 	payload := map[string]any{
 		"instance_id":   t.instanceID,
 		"component":     t.component,
