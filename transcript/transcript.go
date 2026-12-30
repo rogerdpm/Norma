@@ -82,7 +82,7 @@ func (s *Store) Append(path string, recs ...Record) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	w := bufio.NewWriter(f)
 	for _, r := range recs {
 		b, err := json.Marshal(r)
@@ -109,7 +109,7 @@ func (s *Store) Load(path string) ([]Record, error) {
 		}
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	var recs []Record
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 64*1024*1024) // tolerate large tool results

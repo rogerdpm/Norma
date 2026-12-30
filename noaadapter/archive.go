@@ -49,11 +49,11 @@ func (a *fileArchiver) Write(tier noa.Tier, blockID, startRef, endRef string, co
 		return "", "", fmt.Errorf("close archive: %w", err)
 	}
 	if err := os.Chmod(tmpName, 0o600); err != nil {
-		os.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return "", "", fmt.Errorf("chmod archive: %w", err)
 	}
 	if err := os.Rename(tmpName, abs); err != nil {
-		os.Remove(tmpName)
+		_ = os.Remove(tmpName)
 		return "", "", fmt.Errorf("install archive: %w", err)
 	}
 	return abs, filepath.ToSlash(rel), nil

@@ -15,7 +15,7 @@ type stdioCloser struct {
 
 func (s *stdioCloser) Close() error {
 	if s.stdin != nil {
-		s.stdin.Close()
+		_ = s.stdin.Close()
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()
@@ -55,7 +55,7 @@ func NewStdioClient(ctx context.Context, server, command string, env map[string]
 		closer: &stdioCloser{cmd: cmd, stdin: stdin},
 	}
 	if err := c.initialize(ctx); err != nil {
-		c.Close()
+		_ = c.Close()
 		return nil, err
 	}
 	return c, nil
@@ -65,7 +65,7 @@ func NewStdioClient(ctx context.Context, server, command string, env map[string]
 func newClientWithConn(ctx context.Context, server string, r io.Reader, w io.Writer, closer io.Closer) (*Client, error) {
 	c := &Client{server: server, conn: newConn(r, w), closer: closer}
 	if err := c.initialize(ctx); err != nil {
-		c.Close()
+		_ = c.Close()
 		return nil, err
 	}
 	return c, nil

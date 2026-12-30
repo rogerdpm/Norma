@@ -2,7 +2,8 @@ version: "2"
 
 run:
   timeout: 5m
-  tests: false
+  # Include tests so unused does not flag helpers only referenced from _test.go.
+  tests: true
 
 linters:
   default: none
@@ -34,6 +35,22 @@ linters:
         linters:
           - errcheck
           - gosec
+      # Deferred findings: fixing these would change behaviour or reshape the
+      # core turn loop. Scoped per file so the checks stay active elsewhere.
+      # The SDK shell and file tools intentionally run commands and access
+      # paths chosen by the caller, with conventional 0755/0644 permissions.
+      - path: ^tool/(bash|shell_session|task)\.go$
+        text: "G204:"
+        linters: [gosec]
+      - path: ^tool/(files|multiedit)\.go$
+        text: "G(301|304|306|703):"
+        linters: [gosec]
+      - path: ^(memory/memory|skill/skill|tool/search|tool/task|transcript/transcript)\.go$
+        text: "G304:"
+        linters: [gosec]
+      - path: ^harness/query\.go$
+        text: "ST1008:"
+        linters: [staticcheck]
 
 formatters:
   enable:

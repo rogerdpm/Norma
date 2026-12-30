@@ -96,7 +96,7 @@ const (
 	maxSkillDescChars    = 500
 )
 
-// name returns that skill's instructions for the agent to follow.
+// Tool returns a CoreTool that invokes a named skill and returns its instructions.
 func (r *Registry) Tool() tool.CoreTool {
 	avail := r.listing()
 	return tool.Build(tool.Spec{

@@ -169,11 +169,11 @@ func (s *StateStore) writeAtomic(st noa.CompressionState) error {
 		return fmt.Errorf("close state: %w", err)
 	}
 	if err := os.Chmod(name, 0o600); err != nil {
-		os.Remove(name)
+		_ = os.Remove(name)
 		return err
 	}
 	if err := os.Rename(name, s.path); err != nil {
-		os.Remove(name)
+		_ = os.Remove(name)
 		return fmt.Errorf("install state: %w", err)
 	}
 	return nil

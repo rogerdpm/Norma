@@ -166,7 +166,7 @@ func (b *LocalPathBackend) Exec(ctx context.Context, handle contracts.SandboxHan
 		return contracts.SandboxExecResult{}, err
 	case <-cctx.Done():
 		killProcessGroup(cmd)
-		<-done
+		<-done //nolint:errcheck // wait for the killed process; its exit error is expected
 		if errors.Is(cctx.Err(), context.DeadlineExceeded) {
 			return contracts.SandboxExecResult{ExitCode: -1, Stdout: stdout.String(), Stderr: "command timed out", TimedOut: true}, nil
 		}
