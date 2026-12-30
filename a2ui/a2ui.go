@@ -318,6 +318,11 @@ func applyUpdateDataModel(body map[string]any, dataModel *map[string]any) error 
 	if err := validateDataModelShape(v, 0); err != nil {
 		return fmt.Errorf("value: %w", err)
 	}
+	// Only objects can be mutated by later pointer updates; copy them so the
+	// caller's operations stay untouched.
+	if obj, ok := v.(map[string]any); ok {
+		v = cloneMap(obj)
+	}
 	return setJSONPointer(*dataModel, path, v, false)
 }
 
@@ -356,6 +361,10 @@ func validateComponentGraph(byID map[string]map[string]any) error {
 	}
 
 	visiting := map[string]bool{}
+	// checkedAt holds the deepest depth at which each component's subtree passed,
+	// so shared subgraphs are not re-walked exponentially while deeper paths
+	// are still checked against MaxTreeDepth.
+	checkedAt := map[string]int{}
 	var checkTree func(id string, depth int) error
 	checkTree = func(id string, depth int) error {
 		if depth > MaxTreeDepth {
@@ -363,6 +372,9 @@ func validateComponentGraph(byID map[string]map[string]any) error {
 		}
 		if visiting[id] {
 			return fmt.Errorf("cycle detected at component %q", id)
+		}
+		if prev, ok := checkedAt[id]; ok && depth <= prev {
+			return nil
 		}
 		comp, exists := byID[id]
 		if !exists {
@@ -375,6 +387,7 @@ func validateComponentGraph(byID map[string]map[string]any) error {
 				return err
 			}
 		}
+		checkedAt[id] = depth
 		return nil
 	}
 	// sf-api starts depth at 0 for root.
@@ -1152,6 +1165,12 @@ func FormatActionMessage(action *contracts.SFA2UIAction) string {
 		return b.String()
 	}
 	fmt.Fprintf(&b, "[A2UI action] The user submitted %q on surface %s.\n", action.UserAction.Name, action.UserAction.SurfaceID)
+	if src := action.UserAction.SourceComponentID; strings.TrimSpace(src) != "" {
+		fmt.Fprintf(&b, "Source component: %s\n", src)
+	}
+	if msg := action.UserAction.UserMessage; strings.TrimSpace(msg) != "" {
+		fmt.Fprintf(&b, "User message: %q\n", msg)
+	}
 	fmt.Fprintf(&b, "Resolved context: %s\n", contextJSON)
 	if len(action.DataModel) > 0 {
 		if raw, err := json.Marshal(action.DataModel); err == nil {
