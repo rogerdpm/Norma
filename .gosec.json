@@ -1,0 +1,11 @@
+{
+  "global": {
+    "audit": false
+  },
+  "severity": "medium",
+  "confidence": "medium",
+  "exclude-generated": true,
+  "exclude-dirs": [
+    "examples"
+  ]
+}

@@ -132,6 +132,7 @@ func (p *anthropicProvider) send(ctx context.Context, req CompletionRequest, str
 			r.Header.Set("x-api-key", p.cfg.APIKey)
 			r.Header.Set("anthropic-version", p.cfg.APIVersion)
 			r.Header.Set("accept", accept)
+			applyExtraHeaders(r, p.cfg.ExtraHeaders)
 		}, "anthropic")
 	}
 	resp, err := post(req)

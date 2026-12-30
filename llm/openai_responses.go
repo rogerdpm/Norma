@@ -128,6 +128,7 @@ func toResponsesInput(msgs []Message) []orInputItem {
 func (p *openaiResponsesProvider) setHeaders(r *http.Request) {
 	r.Header.Set("content-type", "application/json")
 	r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
+	applyExtraHeaders(r, p.cfg.ExtraHeaders)
 }
 
 // ---- streaming ----

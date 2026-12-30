@@ -24,7 +24,36 @@ Module path: `github.com/Autumn-27/norma` · Go 1.23+ (uses `iter`).
 | `memory` | Persistent long-term memory: markdown-with-frontmatter files + a `MEMORY.md` index, relevance selection, staleness warnings, and `RecallMemory`/`RecordMemory` tools. |
 | `skill` | Named, reusable instruction packages loaded from `SKILL.md` files (YAML frontmatter — `name`/`description`/`license`/`compatibility`/`mcps` — plus a Markdown body). A `Skill` tool injects a chosen skill's procedure on demand as standing guidance that survives compaction, and can unlock a skill's declared MCP tools on invocation. |
 | `coordinator` | Coordinator mode: a top-level agent that decomposes work and delegates to isolated `worker` subagents — LLM-driven (Agent tool + system segment) or programmatic (`RunParallel` fan-out). |
-| `agentcore` | The public entry point: a stateful `Session` whose `Prompt` streams the loop, plus a one-shot `Run`. Aggregates everything above, and optionally persists an append-only JSONL transcript so a session can be resumed (`Session.Resume`). |
+| `agentcore` | The public entry point: a stateful `Session` whose `Prompt`/`PromptMessages` streams the loop, plus a one-shot `Run`. Aggregates everything above, and optionally persists an append-only JSONL transcript so a session can be resumed (`Session.Resume`). |
+| `contracts` | Provider-neutral harness contracts (`RunRequest`, `RunResponse`, `RunStatus`, `ErrorEnvelope`, `HarnessEvent`, `SFRuntimeConfig`, `SandboxSpec`/`Handle`, `AgentHarness`). |
+| `observability` | Recursive secret redaction (`Redact`), strict 8-field `NormalizedTraceFields` allowlist, bounded-cardinality `Metrics`, and safe operation/LLM span helpers. |
+| `sandbox` | `WorkspaceManager` (`<root>/<tenant>/<session>/<run>` with `os.OpenRoot` symlink confinement), modular `SandboxBackend` (`local_path` + hardened `docker_sandbox`), and 7 workspace-confined file tools. |
+| `a2ui` | A2UI v1.0 over AG-UI validator, 9-component basic catalog allowlist, `SurfaceCollector` (duplicate `createSurface` & limit hardening), `ask_user_question`/`render_a2ui` Norma tools, and `a2uiAction` intake. |
+| `agui` | AG-UI v1.0 over SSE transport (`POST /invocations`, `POST /api/ag-ui`, `GET /ping` `Healthy`/`HealthyBusy`), stateful/stateless `Hub`, and async HITL approval interrupt/resume with TTL expiry and LRU eviction. |
+| `runtime` | `HARNESS_*`/`SF_*` configuration, `IdentityProvider` (service-token + fail-closed 503 + test-identity), `OwnershipStore`, async `RunManager`, Software Factory `TopologyHeartbeat`, and `NormaHarness`. |
+| `server` | HTTP composition root exposing `/health/live`, `/health/ready`, `/ping`, `/v1/runs*`, `/v1/sessions*`, `/invocations`, and `/api/ag-ui`. |
+
+## Harness HTTP Server & CLI (`cmd/norma`)
+
+`norma` provides feature parity with `rogerdpm/agent_harnesses` over both REST and AG-UI v1.0 SSE (default port `8004`):
+
+```bash
+# Local dev server (test identity enabled, port 8004)
+HARNESS_MODEL=gpt-4o HARNESS_PROVIDER=openai HARNESS_API_KEY_ENV=OPENAI_API_KEY make run-dev
+
+# Probe health & AgentCore ping
+export AGENT_HARNESS_CLI_TOKEN=test-tenant-a
+go run ./cmd/norma ping --transport agui
+
+# Run over AG-UI SSE with interactive/scripted approval handling
+go run ./cmd/norma run --transport agui --session-id demo --message "Create hello.py"
+go run ./cmd/norma resume --thread-id demo --interrupt-id <ID>
+
+# Run over REST
+go run ./cmd/norma run --wait --message "Summarize the workspace"
+```
+
+See [docs/gap-analysis.md](docs/gap-analysis.md) for the full feature-parity matrix and [SECURITY.md](SECURITY.md) for security controls.
 
 ## Quick start
 
@@ -71,14 +100,17 @@ Mutating tools (Write/Edit/Bash) prompt for approval unless `-yes` is set. Suppl
 - `examples/security-audit` — read-only auditor that delegates to a subagent.
 - `examples/planner-memory` — plan mode (explore → approve → implement) plus persistent memory.
 
-## Tests
+## Tests, Security & Release
 
 ```bash
-go test ./...
+make test             # full test suite
+make test-contracts   # race-enabled HTTP/AG-UI/A2UI/sandbox/MCP contract tests
+make sec              # gosec security scan
+make vuln             # govulncheck vulnerability scan
+make release-check    # validate .goreleaser.yaml
+make release-snapshot # build local multi-platform snapshot release
 ```
-
-Coverage: both provider adapters over `httptest` SSE; the loop end-to-end with a scripted provider (tool execution, message threading, permission denial, max-turns, parallel reads); real tool execution in a temp dir; the permission pipeline matrix; compaction (auto-summary, circuit breaker, micro-compact); hooks (block/rewrite/Stop-gating); subagent dispatch + depth guard; and the MCP client over in-memory pipes.
 
 ## Scope
 
-Implements the core loop, dual providers, tools, the full permission pipeline, compaction, hooks, subagents, and MCP — plus plan mode, long-term memory, the skill system, background tasks, deferred tools, transcript persistence with resume, and coordinator multi-agent orchestration.
+Implements the core loop, dual providers, tools, the full permission pipeline, compaction, hooks, subagents, MCP (stdio + Streamable HTTP + config manager), plan mode, long-term memory, the skill system, background tasks, deferred tools, transcript persistence with resume, coordinator multi-agent orchestration, plus the HTTP/REST/AG-UI v1.0/A2UI v1.0 harness service, Software Factory runtime & topology heartbeats, modular sandboxes (`local_path` + `docker_sandbox`), and GoReleaser/gosec/govulncheck automation.

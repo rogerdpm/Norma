@@ -12,7 +12,8 @@
 .playwright-mcp/
 
 # Local docs / analysis notes
-docs/
+docs/*
+!docs/gap-analysis.md
 
 # Build outputs
 bin/

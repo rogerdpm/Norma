@@ -30,6 +30,7 @@ func (s *stdioCloser) Close() error {
 // env holds extra environment variables (e.g. API tokens an MCP server needs)
 // applied on top of the parent process environment; pass nil for none.
 func NewStdioClient(ctx context.Context, server, command string, env map[string]string, args ...string) (*Client, error) {
+	// #nosec G204 -- MCP stdio client intentionally launches the configured MCP server binary without a shell.
 	cmd := exec.Command(command, args...)
 	if len(env) > 0 {
 		cmd.Env = os.Environ()

@@ -325,6 +325,7 @@ func (p *openaiProvider) Stream(ctx context.Context, req CompletionRequest) iter
 				r.Header.Set("content-type", "application/json")
 				r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
 				r.Header.Set("accept", "text/event-stream")
+				applyExtraHeaders(r, p.cfg.ExtraHeaders)
 			}, "openai")
 			if err != nil {
 				yield(StreamEvent{}, err)
@@ -418,6 +419,7 @@ func (p *openaiProvider) Complete(ctx context.Context, req CompletionRequest) (M
 			r.Header.Set("content-type", "application/json")
 			r.Header.Set("authorization", "Bearer "+p.cfg.APIKey)
 			r.Header.Set("accept", "application/json")
+			applyExtraHeaders(r, p.cfg.ExtraHeaders)
 		}, "openai")
 		if err != nil {
 			return Message{}, "", Usage{}, err

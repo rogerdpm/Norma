@@ -120,7 +120,8 @@ func newFetchClient(cfg WebFetchConfig) *http.Client {
 	}
 	switch {
 	case cfg.InsecureTLS:
-		tr.TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+		// #nosec G402 -- Opt-in WebFetchConfig.InsecureTLS explicitly requested by host for intercepting proxies.
+		tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, InsecureSkipVerify: true}
 	case cfg.CACert != "":
 		// Trust the proxy's CA in addition to the system roots, so certs it
 		// re-signs verify while every other connection stays fully checked.
@@ -130,7 +131,7 @@ func newFetchClient(cfg WebFetchConfig) *http.Client {
 				pool = x509.NewCertPool()
 			}
 			if pool.AppendCertsFromPEM(pem) {
-				tr.TLSClientConfig = &tls.Config{RootCAs: pool}
+				tr.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool}
 			}
 		}
 	}

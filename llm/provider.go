@@ -135,8 +135,22 @@ type Config struct {
 	// Ignored by the Anthropic and Responses formats, which name the field
 	// themselves ("max_tokens" / "max_output_tokens").
 	MaxTokensField string
+	// ExtraHeaders holds additional HTTP headers sent on every provider request
+	// (e.g. X-Agent-Token for Software Factory gateway authentication). Reserved
+	// wire headers (content-type, accept) cannot be overridden.
+	ExtraHeaders map[string]string
 
 	limiter *rateLimiter // built from RateLimit by NewProvider; shared via the provider
+}
+
+func applyExtraHeaders(r *http.Request, extra map[string]string) {
+	for k, v := range extra {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk == "" || lk == "content-type" || lk == "accept" {
+			continue
+		}
+		r.Header.Set(k, v)
+	}
 }
 
 // retries returns the effective retry count (0 → default 3; negative → 0).

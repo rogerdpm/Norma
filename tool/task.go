@@ -237,7 +237,7 @@ func NewManager(sessionID string) (*Manager, error) {
 		sessionID = "default"
 	}
 	dir := filepath.Join(baseTaskDir(), sessionID, "tasks")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return nil, err
 	}
 	cleanStaleSessions(baseTaskDir(), sessionID)

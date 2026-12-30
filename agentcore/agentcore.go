@@ -382,6 +382,18 @@ func (s *Session) Close() error {
 // Messages returns the conversation history.
 func (s *Session) Messages() []llm.Message { return s.messages }
 
+// SetMessages replaces the session's conversation history (e.g. when hydrating
+// stateless history from an external caller).
+func (s *Session) SetMessages(msgs []llm.Message) {
+	if len(msgs) == 0 {
+		s.messages = nil
+		return
+	}
+	cp := make([]llm.Message, len(msgs))
+	copy(cp, msgs)
+	s.messages = cp
+}
+
 // Usage returns cumulative token usage.
 func (s *Session) Usage() llm.Usage { return s.usage }
 
@@ -528,6 +540,70 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 	s.messages = append(s.messages, userMsg)
 	if s.writer != nil {
 		s.writer.RecordMessage(userMsg, llm.Usage{})
+		ctx = transcript.WithSessionID(ctx, s.sessionID)
+	}
+	var reminderExtra string
+	if s.opts.SystemReminderFunc != nil {
+		reminderExtra = s.opts.SystemReminderFunc()
+	}
+	in := harness.QueryInput{
+		Provider:                s.opts.Provider,
+		System:                  s.system(),
+		DynamicBoundary:         s.opts.DynamicBoundary,
+		Messages:                s.messages,
+		SystemReminder:          buildSystemReminder(reminderExtra),
+		Tools:                   s.registry,
+		DeferredTools:           s.opts.DeferredTools,
+		MaxTokens:               s.opts.MaxTokens,
+		Temperature:             s.opts.Temperature,
+		MaxTurns:                s.opts.MaxTurns,
+		MaxDuration:             s.opts.MaxDuration,
+		Settlement:              s.opts.Settlement,
+		MaxConcurrency:          s.opts.MaxConcurrency,
+		WorkingDir:              s.opts.WorkingDir,
+		Todos:                   s.opts.Todos,
+		ToolOutputDir:           s.opts.ToolOutputDir,
+		MaxToolOutputChars:      s.opts.MaxToolOutputChars,
+		UntrustedOutputBoundary: s.opts.UntrustedOutputBoundary,
+		Tasks:                   s.tasks,
+		BashEnv:                 s.opts.BashEnv,
+		PermissionMode:          s.opts.PermissionMode,
+		Allowed:                 s.opts.AllowedTools,
+		Disallowed:              s.opts.DisallowedTools,
+		CanUseTool:              s.opts.CanUseTool,
+		Hooks:                   s.opts.Hooks,
+		Compactor:               s.compactor,
+		TokenBudget:             s.opts.TokenBudget,
+		EscalateMaxTokens:       s.opts.EscalateMaxTokens,
+		NonStreaming:            s.opts.NonStreaming,
+	}
+	if s.writer != nil {
+		in.Recorder = s.writer
+	}
+	if s.planCtrl != nil {
+		in.PermissionModeFunc = s.planCtrl.Mode
+	}
+	inner := harness.Query(ctx, in, s.opts.Deps)
+	return func(yield func(harness.Event, error) bool) {
+		for ev, err := range inner {
+			if ev.Kind == harness.KindResult && ev.Terminal != nil {
+				s.messages = ev.Terminal.Messages
+				s.usage = ev.Terminal.Usage
+			}
+			if !yield(ev, err) {
+				return
+			}
+		}
+	}
+}
+
+// PromptMessages replaces the session history with msgs and streams the agent
+// loop without appending an extra user message. Intended for stateless-history
+// callers that supply the full conversation (including assistant tool_use and
+// tool_result turns) on every request.
+func (s *Session) PromptMessages(ctx context.Context, msgs []llm.Message) iter.Seq2[harness.Event, error] {
+	s.SetMessages(msgs)
+	if s.writer != nil {
 		ctx = transcript.WithSessionID(ctx, s.sessionID)
 	}
 	var reminderExtra string

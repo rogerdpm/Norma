@@ -51,7 +51,7 @@ func resolveRipgrep() string {
 	if p, err := exec.LookPath("rg"); err == nil {
 		return p
 	}
-	if os.Getenv("NORMA_RIPGREP_NO_INSTALL") != "" {
+	if os.Getenv("NORMA_RIPGREP_NO_INSTALL") != "" || os.Getenv("NORMA_RIPGREP_AUTO_INSTALL") != "1" {
 		return ""
 	}
 	return installRipgrepViaNpm()
