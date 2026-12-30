@@ -69,21 +69,23 @@ func newAskUserQuestionTool(collector *SurfaceCollector) tool.CoreTool {
 			if err != nil {
 				return tool.Errorf(err.Error()), nil
 			}
-			return tool.Text(fmt.Sprintf("Rendered question surface %s. End your turn now and wait for the user's answer.", sid)), nil
+			return tool.Text(fmt.Sprintf("Question displayed to the user (surface %s). Stop now and wait for the user's answer; do not answer the question yourself.", sid)), nil
 		},
 	})
 }
 
 func newRenderA2UITool(collector *SurfaceCollector) tool.CoreTool {
 	return tool.Build(tool.Spec{
-		Name:        "render_a2ui",
-		Description: "Render a validated A2UI v1.0 surface using either full a2ui operations or shorthand components + data_model.",
+		Name: "render_a2ui",
+		Description: `Render a validated A2UI v1.0 surface. Prefer the shorthand form:
+{"components":[{"id":"root","component":"Card","child":"body"},{"id":"body","component":"Column","children":["t"]},{"id":"t","component":"Text","text":"Hello"}],"data_model":{}}
+Rules the harness (and sf-api) enforce: include id "root"; Column/Row need children[]; Card needs child; Button needs child + action.event; ChoicePicker needs variant+options+value{@path}; context values are scalars or {@path} only; at most 100 components. The harness assigns a unique ui_<runId> surfaceId — do not rely on a model-chosen id.`,
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"operations": map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
-				"components": map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
-				"data_model": map[string]any{"type": "object"},
+				"operations": map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Full A2UI operations. createSurface.surfaceId is rewritten to ui_<runId>."},
+				"components": map[string]any{"type": "array", "items": map[string]any{"type": "object"}, "description": "Shorthand component list (preferred)."},
+				"data_model": map[string]any{"type": "object", "description": "Optional data model for the shorthand form."},
 			},
 		},
 		ReadOnly:    func(json.RawMessage) bool { return true },
@@ -102,7 +104,7 @@ func newRenderA2UITool(collector *SurfaceCollector) tool.CoreTool {
 			if err != nil {
 				return tool.Errorf(err.Error()), nil
 			}
-			return tool.Text(fmt.Sprintf("Rendered A2UI surface %s.", sid)), nil
+			return tool.Text(fmt.Sprintf("Surface %s displayed to the user.", sid)), nil
 		},
 	})
 }

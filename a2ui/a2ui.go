@@ -1,6 +1,10 @@
 // Package a2ui implements A2UI v1.0 validation, surface collection, duplicate
 // surface hardening, action intake, and Norma CoreTools (ask_user_question and
 // render_a2ui) matching agent_harnesses' A2UI v1.0 over AG-UI specification.
+//
+// Validation is intentionally at least as strict as software_factory sf-api's
+// internal/sessions/a2ui.go so Norma never tells the model a surface rendered
+// when sf-api would silently drop it.
 package a2ui
 
 import (
@@ -11,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/norma/contracts"
 )
@@ -29,13 +34,17 @@ const (
 	MaxQuestionLength       = 1_000
 	MaxOptionLabelLength    = 200
 	MaxRenderA2UIRetries    = 2
-	MaxJSONPointerLength    = 256
 )
 
 // SystemPromptAddition is appended to system instructions when A2UI v1.0 is negotiated.
-const SystemPromptAddition = `You have A2UI v1.0 rendering tools available (ask_user_question and render_a2ui).
-Use ask_user_question when you need structured clarification or a choice from the user — call it once and end your turn cleanly without repeating the full form in prose.
-Use render_a2ui to present rich structured cards or interactive forms using only the negotiated basic catalog components. Always include a "root" component and unique surfaceId values.`
+const SystemPromptAddition = `You can ask the user a clarifying question with an interactive form by calling ask_user_question. Use it when a required detail is missing and a short list of options or a short answer would help. Ask at most one question at a time. After calling it, reply with one short sentence and stop; the user's answer will arrive as the next message.
+
+You also have render_a2ui for custom cards. Prefer ask_user_question for Q&A. When using render_a2ui:
+- Only use catalog components: Text, Row, Column, Card, Divider, Button, TextField, CheckBox, ChoicePicker.
+- Always include a component with id "root".
+- Column/Row require "children" (array of ids). Card requires "child". Button requires "child" and "action.event". ChoicePicker requires "variant" ("mutuallyExclusive" or "multipleSelection"), "options", and "value":{"@path":"/..."}.
+- TextField/CheckBox/ChoicePicker "value" must be {"@path":"/..."}. Button action.event.context values must be scalars or {"@path":"/..."} — no nested objects or arrays.
+- Prefer the components+data_model shorthand; the harness assigns a unique surfaceId. Do not reuse surfaceIds across turns.`
 
 var (
 	surfaceIDRe   = regexp.MustCompile(`^[a-z][a-z0-9_]{0,80}$`)
@@ -76,7 +85,7 @@ var componentAllowedProps = map[string]map[string]bool{
 	"ChoicePicker": {"value": true, "options": true, "label": true, "variant": true, "displayStyle": true, "filterable": true},
 }
 
-var forbiddenGlobalKeys = map[string]bool{
+var forbiddenComponentKeys = map[string]bool{
 	"@catalogId":   true,
 	"@metadata":    true,
 	"@checks":      true,
@@ -104,6 +113,10 @@ func ResolveAllowedComponents(negotiated []string) map[string]bool {
 
 // ValidateOperations validates a snapshot's a2ui_operations array and returns the
 // target surfaceId and whether createSurface is present.
+//
+// Component graphs are validated after merging createSurface + updateComponents
+// (matching sf-api), so createSurface may omit inline components when a later
+// updateComponents supplies them.
 func ValidateOperations(ops []map[string]any, allowed map[string]bool) (surfaceID string, hasCreate bool, err error) {
 	if len(ops) == 0 {
 		return "", false, errors.New("a2ui_operations must not be empty")
@@ -119,6 +132,10 @@ func ValidateOperations(ops []map[string]any, allowed map[string]bool) (surfaceI
 	if len(raw) > MaxSnapshotBytes {
 		return "", false, fmt.Errorf("snapshot exceeds %d bytes (%d)", MaxSnapshotBytes, len(raw))
 	}
+
+	byID := map[string]map[string]any{}
+	dataModel := map[string]any{}
+	deleted := false
 
 	for idx, op := range ops {
 		if v, _ := op["version"].(string); v != Version {
@@ -159,36 +176,56 @@ func ValidateOperations(ops []map[string]any, allowed map[string]bool) (surfaceI
 					return "", false, fmt.Errorf("deleteSurface: unexpected key %q", k)
 				}
 			}
+			deleted = true
 		case "createSurface":
 			if idx != 0 {
 				return "", false, errors.New("createSurface must be at index 0")
 			}
 			hasCreate = true
-			if err := validateCreateSurface(body, allowed); err != nil {
+			if err := applyCreateSurface(body, allowed, byID, &dataModel); err != nil {
 				return "", false, fmt.Errorf("createSurface: %w", err)
 			}
 		case "updateComponents":
 			if idx == 0 {
 				return "", false, errors.New("non-delete snapshot must begin with createSurface")
 			}
-			if err := validateUpdateComponents(body, allowed); err != nil {
+			if err := applyUpdateComponents(body, allowed, byID); err != nil {
 				return "", false, fmt.Errorf("updateComponents: %w", err)
 			}
 		case "updateDataModel":
 			if idx == 0 {
 				return "", false, errors.New("non-delete snapshot must begin with createSurface")
 			}
-			if err := validateUpdateDataModel(body); err != nil {
+			if err := applyUpdateDataModel(body, &dataModel); err != nil {
 				return "", false, fmt.Errorf("updateDataModel: %w", err)
 			}
 		default:
 			return "", false, fmt.Errorf("operation[%d]: unsupported operation %q", idx, opKey)
 		}
 	}
+
+	if deleted {
+		return surfaceID, hasCreate, nil
+	}
+	if !hasCreate {
+		return "", false, errors.New("snapshot must start with a createSurface operation")
+	}
+	if len(byID) == 0 {
+		return "", false, errors.New("surface has no components")
+	}
+	if len(byID) > MaxComponentsPerSurface {
+		return "", false, fmt.Errorf("too many components (%d > %d)", len(byID), MaxComponentsPerSurface)
+	}
+	if _, hasRoot := byID["root"]; !hasRoot {
+		return "", false, errors.New("components must include a \"root\" component")
+	}
+	if err := validateComponentGraph(byID); err != nil {
+		return "", false, err
+	}
 	return surfaceID, hasCreate, nil
 }
 
-func validateCreateSurface(body map[string]any, allowed map[string]bool) error {
+func applyCreateSurface(body map[string]any, allowed map[string]bool, byID map[string]map[string]any, dataModel *map[string]any) error {
 	for k := range body {
 		switch k {
 		case "surfaceId", "catalogId", "components", "dataModel", "sendDataModel":
@@ -213,22 +250,23 @@ func validateCreateSurface(body map[string]any, allowed map[string]bool) error {
 		if !ok {
 			return errors.New("dataModel must be an object")
 		}
-		if err := validateLiteral(m, 0); err != nil {
+		if err := validateDataModelShape(m, 0); err != nil {
 			return fmt.Errorf("dataModel: %w", err)
 		}
+		*dataModel = cloneMap(m)
 	}
 	rawComps, ok := body["components"]
-	if !ok {
-		return errors.New("components is required")
+	if !ok || rawComps == nil {
+		return nil
 	}
 	comps, err := asObjectSlice(rawComps)
 	if err != nil {
 		return fmt.Errorf("components: %w", err)
 	}
-	return validateComponentsAndTree(comps, allowed)
+	return mergeComponents(comps, allowed, byID)
 }
 
-func validateUpdateComponents(body map[string]any, allowed map[string]bool) error {
+func applyUpdateComponents(body map[string]any, allowed map[string]bool, byID map[string]map[string]any) error {
 	for k := range body {
 		if k != "surfaceId" && k != "components" {
 			return fmt.Errorf("unexpected key %q", k)
@@ -238,45 +276,67 @@ func validateUpdateComponents(body map[string]any, allowed map[string]bool) erro
 	if err != nil {
 		return fmt.Errorf("components: %w", err)
 	}
-	return validateComponentsAndTree(comps, allowed)
+	return mergeComponents(comps, allowed, byID)
 }
 
-func validateUpdateDataModel(body map[string]any) error {
+func applyUpdateDataModel(body map[string]any, dataModel *map[string]any) error {
 	for k := range body {
 		if k != "surfaceId" && k != "path" && k != "value" {
 			return fmt.Errorf("unexpected key %q", k)
 		}
 	}
+	path := "/"
 	if p, exists := body["path"]; exists && p != nil {
 		s, ok := p.(string)
 		if !ok || !isValidPointer(s) {
 			return errors.New("path must be a JSON pointer starting with '/'")
 		}
+		path = s
 	}
-	if v, exists := body["value"]; exists {
-		if err := validateLiteral(v, 0); err != nil {
-			return fmt.Errorf("value: %w", err)
+	if *dataModel == nil {
+		*dataModel = map[string]any{}
+	}
+	v, exists := body["value"]
+	if !exists || v == nil {
+		if path == "/" {
+			*dataModel = map[string]any{}
+			return nil
 		}
+		return setJSONPointer(*dataModel, path, nil, true)
 	}
-	return nil
+	if path == "/" {
+		obj, ok := v.(map[string]any)
+		if !ok {
+			return errors.New("root dataModel must be an object")
+		}
+		if err := validateDataModelShape(obj, 0); err != nil {
+			return err
+		}
+		*dataModel = cloneMap(obj)
+		return nil
+	}
+	if err := validateDataModelShape(v, 0); err != nil {
+		return fmt.Errorf("value: %w", err)
+	}
+	// Only objects can be mutated by later pointer updates; copy them so the
+	// caller's operations stay untouched.
+	if obj, ok := v.(map[string]any); ok {
+		v = cloneMap(obj)
+	}
+	return setJSONPointer(*dataModel, path, v, false)
 }
 
-func validateComponentsAndTree(comps []map[string]any, allowed map[string]bool) error {
-	if len(comps) == 0 {
-		return errors.New("components must not be empty")
-	}
-	if len(comps) > MaxComponentsPerSurface {
-		return fmt.Errorf("too many components (%d > %d)", len(comps), MaxComponentsPerSurface)
-	}
-	byID := make(map[string]map[string]any, len(comps))
+func mergeComponents(comps []map[string]any, allowed map[string]bool, byID map[string]map[string]any) error {
+	seen := map[string]bool{}
 	for i, c := range comps {
 		id, _ := c["id"].(string)
 		if !componentIDRe.MatchString(id) {
 			return fmt.Errorf("components[%d]: invalid id %q", i, id)
 		}
-		if _, dup := byID[id]; dup {
+		if seen[id] {
 			return fmt.Errorf("duplicate component id %q", id)
 		}
+		seen[id] = true
 		kind, _ := c["component"].(string)
 		if !allowed[kind] {
 			return fmt.Errorf("component %q (%q) is not allowed", id, kind)
@@ -286,11 +346,25 @@ func validateComponentsAndTree(comps []map[string]any, allowed map[string]bool) 
 		}
 		byID[id] = c
 	}
-	if _, hasRoot := byID["root"]; !hasRoot {
-		return errors.New("components must include a \"root\" component")
+	return nil
+}
+
+func validateComponentGraph(byID map[string]map[string]any) error {
+	// Spec 2.4 / sf-api: every referenced child id must exist, including refs
+	// from components that are not reachable from root.
+	for id, comp := range byID {
+		for _, cid := range childIDs(comp) {
+			if _, exists := byID[cid]; !exists {
+				return fmt.Errorf("component %q references unknown child %q", id, cid)
+			}
+		}
 	}
+
 	visiting := map[string]bool{}
-	visited := map[string]bool{}
+	// checkedAt holds the deepest depth at which each component's subtree passed,
+	// so shared subgraphs are not re-walked exponentially while deeper paths
+	// are still checked against MaxTreeDepth.
+	checkedAt := map[string]int{}
 	var checkTree func(id string, depth int) error
 	checkTree = func(id string, depth int) error {
 		if depth > MaxTreeDepth {
@@ -299,39 +373,44 @@ func validateComponentsAndTree(comps []map[string]any, allowed map[string]bool) 
 		if visiting[id] {
 			return fmt.Errorf("cycle detected at component %q", id)
 		}
-		if visited[id] {
+		if prev, ok := checkedAt[id]; ok && depth <= prev {
 			return nil
 		}
+		comp, exists := byID[id]
+		if !exists {
+			return fmt.Errorf("missing component %q", id)
+		}
 		visiting[id] = true
-		comp := byID[id]
-		var children []string
-		if ch, ok := comp["child"].(string); ok && ch != "" {
-			children = append(children, ch)
-		}
-		if rawList, exists := comp["children"]; exists {
-			if list, err := asStringSlice(rawList); err == nil {
-				children = append(children, list...)
-			}
-		}
-		for _, cid := range children {
-			if _, exists := byID[cid]; !exists {
-				return fmt.Errorf("component %q references unknown child %q", id, cid)
-			}
+		defer func() { visiting[id] = false }()
+		for _, cid := range childIDs(comp) {
 			if err := checkTree(cid, depth+1); err != nil {
 				return err
 			}
 		}
-		visiting[id] = false
-		visited[id] = true
+		checkedAt[id] = depth
 		return nil
 	}
-	return checkTree("root", 1)
+	// sf-api starts depth at 0 for root.
+	return checkTree("root", 0)
+}
+
+func childIDs(comp map[string]any) []string {
+	var children []string
+	if ch, ok := comp["child"].(string); ok && ch != "" {
+		children = append(children, ch)
+	}
+	if rawList, exists := comp["children"]; exists {
+		if list, err := asStringSlice(rawList); err == nil {
+			children = append(children, list...)
+		}
+	}
+	return children
 }
 
 func validateComponentProps(id, kind string, c map[string]any) error {
 	allowedProps := componentAllowedProps[kind]
 	for k, v := range c {
-		if forbiddenGlobalKeys[k] {
+		if forbiddenComponentKeys[k] {
 			return fmt.Errorf("component %q: forbidden key %q", id, k)
 		}
 		if k == "id" || k == "component" {
@@ -342,7 +421,7 @@ func validateComponentProps(id, kind string, c map[string]any) error {
 			if !ok {
 				return fmt.Errorf("component %q: @accessibility must be an object", id)
 			}
-			if err := validateLiteral(m, 0); err != nil {
+			if err := validateDataModelShape(m, 0); err != nil {
 				return fmt.Errorf("component %q: @accessibility: %w", id, err)
 			}
 			continue
@@ -354,10 +433,12 @@ func validateComponentProps(id, kind string, c map[string]any) error {
 
 	switch kind {
 	case "Column", "Row":
-		if ch, exists := c["children"]; exists {
-			if _, err := asStringSlice(ch); err != nil {
-				return fmt.Errorf("component %q: children must be a string list", id)
-			}
+		ch, exists := c["children"]
+		if !exists {
+			return fmt.Errorf("component %q: children is required", id)
+		}
+		if _, err := asStringSlice(ch); err != nil {
+			return fmt.Errorf("component %q: children must be a string list", id)
 		}
 		for _, k := range []string{"justify", "align"} {
 			if v, exists := c[k]; exists {
@@ -367,11 +448,9 @@ func validateComponentProps(id, kind string, c map[string]any) error {
 			}
 		}
 	case "Card":
-		if ch, exists := c["child"]; exists {
-			s, ok := ch.(string)
-			if !ok || strings.TrimSpace(s) == "" {
-				return fmt.Errorf("component %q: child must be a non-empty string", id)
-			}
+		ch, ok := c["child"].(string)
+		if !ok || strings.TrimSpace(ch) == "" {
+			return fmt.Errorf("component %q: Card.child is required", id)
 		}
 	case "Text":
 		if err := validateStringOrPath(c["text"], true); err != nil {
@@ -401,10 +480,12 @@ func validateComponentProps(id, kind string, c map[string]any) error {
 				return fmt.Errorf("component %q: invalid Button variant %q", id, s)
 			}
 		}
-		if act, exists := c["action"]; exists {
-			if err := validateButtonAction(act); err != nil {
-				return fmt.Errorf("component %q: action: %w", id, err)
-			}
+		act, exists := c["action"]
+		if !exists {
+			return fmt.Errorf("component %q: Button.action is required", id)
+		}
+		if err := validateButtonAction(act); err != nil {
+			return fmt.Errorf("component %q: action: %w", id, err)
 		}
 	case "TextField":
 		if err := validatePathBinding(c["value"]); err != nil {
@@ -436,6 +517,10 @@ func validateComponentProps(id, kind string, c map[string]any) error {
 		if err := validatePathBinding(c["value"]); err != nil {
 			return fmt.Errorf("component %q: value: %w", id, err)
 		}
+		variant, _ := c["variant"].(string)
+		if variant != "mutuallyExclusive" && variant != "multipleSelection" {
+			return fmt.Errorf("component %q: ChoicePicker.variant is required (mutuallyExclusive|multipleSelection)", id)
+		}
 		opts, err := asObjectSlice(c["options"])
 		if err != nil || len(opts) == 0 || len(opts) > MaxChoiceOptions {
 			return fmt.Errorf("component %q: options must have 1..%d items", id, MaxChoiceOptions)
@@ -444,7 +529,7 @@ func validateComponentProps(id, kind string, c map[string]any) error {
 		for idx, o := range opts {
 			lbl, _ := o["label"].(string)
 			val, _ := o["value"].(string)
-			if strings.TrimSpace(lbl) == "" || len(lbl) > MaxOptionLabelLength {
+			if strings.TrimSpace(lbl) == "" || utf8.RuneCountInString(lbl) > MaxTextLength {
 				return fmt.Errorf("component %q: options[%d].label invalid", id, idx)
 			}
 			if strings.TrimSpace(val) == "" || seen[val] {
@@ -455,12 +540,6 @@ func validateComponentProps(id, kind string, c map[string]any) error {
 		if v, exists := c["label"]; exists {
 			if err := validateStringOrPath(v, false); err != nil {
 				return fmt.Errorf("component %q: label: %w", id, err)
-			}
-		}
-		if v, exists := c["variant"]; exists {
-			s, _ := v.(string)
-			if s != "mutuallyExclusive" && s != "multipleSelection" {
-				return fmt.Errorf("component %q: invalid ChoicePicker variant %q", id, s)
 			}
 		}
 		if v, exists := c["displayStyle"]; exists {
@@ -482,6 +561,9 @@ func validateButtonAction(v any) error {
 	if !ok {
 		return errors.New("must be an object")
 	}
+	if _, has := m["functionCall"]; has {
+		return errors.New("functionCall is not supported")
+	}
 	for k := range m {
 		if k != "event" {
 			return fmt.Errorf("disallowed action key %q", k)
@@ -500,7 +582,7 @@ func validateButtonAction(v any) error {
 		case "name":
 		case "userMessage":
 			s, ok := val.(string)
-			if !ok || len(s) > MaxTextLength {
+			if !ok || utf8.RuneCountInString(s) > MaxTextLength {
 				return errors.New("event.userMessage must be a string")
 			}
 		case "context":
@@ -509,10 +591,7 @@ func validateButtonAction(v any) error {
 				return errors.New("event.context must be an object")
 			}
 			for ck, cv := range cm {
-				if isPathBinding(cv) {
-					continue
-				}
-				if err := validateLiteral(cv, 0); err != nil {
+				if err := validateLiteralOrPath(cv); err != nil {
 					return fmt.Errorf("event.context.%s: %w", ck, err)
 				}
 			}
@@ -524,7 +603,7 @@ func validateButtonAction(v any) error {
 }
 
 func isValidPointer(p string) bool {
-	return strings.HasPrefix(p, "/") && len(p) <= MaxJSONPointerLength
+	return strings.HasPrefix(p, "/")
 }
 
 func isPathBinding(v any) bool {
@@ -551,7 +630,7 @@ func validateStringOrPath(v any, required bool) error {
 		return nil
 	}
 	if s, ok := v.(string); ok {
-		if len(s) > MaxTextLength {
+		if utf8.RuneCountInString(s) > MaxTextLength {
 			return fmt.Errorf("string exceeds %d chars", MaxTextLength)
 		}
 		return nil
@@ -562,7 +641,33 @@ func validateStringOrPath(v any, required bool) error {
 	return errors.New("must be a string or {\"@path\": \"/...\"}")
 }
 
-func validateLiteral(v any, depth int) error {
+// validateLiteralOrPath matches sf-api: scalars or a single @path binding.
+// Nested objects/arrays in Button.action.event.context are rejected.
+func validateLiteralOrPath(v any) error {
+	switch val := v.(type) {
+	case nil, bool, float64, int, int64, json.Number:
+		return nil
+	case string:
+		if utf8.RuneCountInString(val) > MaxTextLength {
+			return fmt.Errorf("string exceeds %d chars", MaxTextLength)
+		}
+		return nil
+	case map[string]any:
+		if _, has := val["@call"]; has {
+			return errors.New("@call values are not supported")
+		}
+		if isPathBinding(val) {
+			return nil
+		}
+		return errors.New("must be a literal scalar or {\"@path\": \"/...\"} binding (not an object/array)")
+	case []any:
+		return errors.New("must be a literal scalar or {\"@path\": \"/...\"} binding (not an object/array)")
+	default:
+		return fmt.Errorf("must be a literal scalar or {\"@path\": \"/...\"} binding (unsupported type %T)", v)
+	}
+}
+
+func validateDataModelShape(v any, depth int) error {
 	if depth > MaxTreeDepth {
 		return errors.New("nesting depth exceeded")
 	}
@@ -570,30 +675,82 @@ func validateLiteral(v any, depth int) error {
 	case nil, bool, float64, int, int64, json.Number:
 		return nil
 	case string:
-		if len(val) > MaxTextLength {
+		if utf8.RuneCountInString(val) > MaxTextLength {
 			return fmt.Errorf("string exceeds %d chars", MaxTextLength)
 		}
 		return nil
 	case []any:
 		for _, item := range val {
-			if err := validateLiteral(item, depth+1); err != nil {
+			if err := validateDataModelShape(item, depth+1); err != nil {
 				return err
 			}
 		}
 		return nil
 	case map[string]any:
 		for k, item := range val {
-			if forbiddenGlobalKeys[k] || strings.HasPrefix(k, "@") {
-				return fmt.Errorf("forbidden key %q in literal value", k)
+			if k == "@call" || k == "@checks" || k == "@catalogId" || k == "@metadata" {
+				return fmt.Errorf("forbidden key %q in data model", k)
 			}
-			if err := validateLiteral(item, depth+1); err != nil {
+			if err := validateDataModelShape(item, depth+1); err != nil {
 				return err
 			}
 		}
 		return nil
 	default:
-		return fmt.Errorf("unsupported literal type %T", v)
+		return fmt.Errorf("unsupported data model type %T", v)
 	}
+}
+
+func setJSONPointer(root map[string]any, pointer string, value any, remove bool) error {
+	if pointer == "" || pointer == "/" {
+		return errors.New("cannot set root via pointer helper")
+	}
+	if !strings.HasPrefix(pointer, "/") {
+		return errors.New("invalid JSON pointer")
+	}
+	parts := strings.Split(pointer[1:], "/")
+	cur := root
+	for i, part := range parts {
+		part = strings.ReplaceAll(strings.ReplaceAll(part, "~1", "/"), "~0", "~")
+		if i == len(parts)-1 {
+			if remove {
+				delete(cur, part)
+			} else {
+				cur[part] = value
+			}
+			return nil
+		}
+		next, ok := cur[part]
+		if !ok {
+			child := map[string]any{}
+			cur[part] = child
+			cur = child
+			continue
+		}
+		child, ok := next.(map[string]any)
+		if !ok {
+			return errors.New("JSON pointer path conflict")
+		}
+		cur = child
+	}
+	return nil
+}
+
+func cloneMap(in map[string]any) map[string]any {
+	if in == nil {
+		return map[string]any{}
+	}
+	b, err := json.Marshal(in)
+	if err != nil {
+		out := make(map[string]any, len(in))
+		maps.Copy(out, in)
+		return out
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil || out == nil {
+		return map[string]any{}
+	}
+	return out
 }
 
 func asObjectSlice(v any) ([]map[string]any, error) {
@@ -648,6 +805,57 @@ func SanitizeRunID(runID string) string {
 	return s
 }
 
+func makePrefixedSurfaceID(prefix, runID string, index int) string {
+	suffix := ""
+	if index > 1 {
+		suffix = fmt.Sprintf("_%d", index)
+	}
+	sid := prefix + "_" + runID + suffix
+	if !surfaceIDRe.MatchString(sid) {
+		// Extremely defensive: truncate run body so the id stays valid.
+		maxBody := 81 - len(prefix) - 1 - len(suffix)
+		if maxBody < 1 {
+			maxBody = 1
+		}
+		body := runID
+		if len(body) > maxBody {
+			body = body[:maxBody]
+		}
+		sid = prefix + "_" + body + suffix
+	}
+	return sid
+}
+
+func rewriteOpsSurfaceID(ops []map[string]any, surfaceID string) []map[string]any {
+	out := make([]map[string]any, 0, len(ops))
+	for _, op := range ops {
+		cp := maps.Clone(op)
+		for k, v := range cp {
+			if k == "version" {
+				continue
+			}
+			body, ok := v.(map[string]any)
+			if !ok {
+				continue
+			}
+			bodyCopy := maps.Clone(body)
+			bodyCopy["surfaceId"] = surfaceID
+			cp[k] = bodyCopy
+		}
+		out = append(out, cp)
+	}
+	return out
+}
+
+func opsHaveCreateSurface(ops []map[string]any) bool {
+	for _, op := range ops {
+		if _, ok := op["createSurface"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // SurfaceSnapshot is one validated A2UI surface ready to emit as ACTIVITY_SNAPSHOT.
 type SurfaceSnapshot struct {
 	SurfaceID  string
@@ -699,13 +907,14 @@ type QuestionOption struct {
 	Value string `json:"value"`
 }
 
-// AddQuestion builds, validates, and collects an interactive Q&A surface.
+// AddQuestion builds, validates, and collects an interactive Q&A surface matching
+// the Section 2.10 / 3.4 wire example (badge, chips, optional free text, Submit).
 func (c *SurfaceCollector) AddQuestion(question string, options []QuestionOption, multiSelect, allowFreeText bool, freeTextLabel string) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	question = strings.TrimSpace(question)
-	if question == "" || len(question) > MaxQuestionLength {
+	if question == "" || utf8.RuneCountInString(question) > MaxQuestionLength {
 		return "", fmt.Errorf("question must be 1..%d characters", MaxQuestionLength)
 	}
 	if len(c.surfaces) >= MaxSurfacesPerRun {
@@ -719,22 +928,13 @@ func (c *SurfaceCollector) AddQuestion(question string, options []QuestionOption
 	}
 
 	c.qaCount++
-	sid := "qa_" + c.runID
-	if c.qaCount > 1 {
-		sid = fmt.Sprintf("qa_%s_%d", c.runID, c.qaCount)
-	}
+	sid := makePrefixedSurfaceID("qa", c.runID, c.qaCount)
 	if c.createdSurfaceIDs[sid] {
 		return "", fmt.Errorf("A2UI error: surfaceId %q was already created earlier in this run; use a new surfaceId", sid)
 	}
 
-	children := []string{"q_text"}
-	components := []map[string]any{
-		{"id": "root", "component": "Card", "child": "layout"},
-		{"id": "q_text", "component": "Text", "text": question, "variant": "body"},
-	}
-
+	optMaps := make([]any, 0, len(options))
 	if len(options) > 0 {
-		optMaps := make([]any, 0, len(options))
 		seen := map[string]bool{}
 		for i, o := range options {
 			lbl := strings.TrimSpace(o.Label)
@@ -745,7 +945,7 @@ func (c *SurfaceCollector) AddQuestion(question string, options []QuestionOption
 			if !optionValueRe.MatchString(val) {
 				return "", fmt.Errorf("invalid option value %q", val)
 			}
-			if lbl == "" || len(lbl) > MaxOptionLabelLength {
+			if lbl == "" || utf8.RuneCountInString(lbl) > MaxOptionLabelLength {
 				return "", fmt.Errorf("invalid option label at index %d", i)
 			}
 			if seen[val] {
@@ -754,37 +954,68 @@ func (c *SurfaceCollector) AddQuestion(question string, options []QuestionOption
 			seen[val] = true
 			optMaps = append(optMaps, map[string]any{"label": lbl, "value": val})
 		}
+	}
+
+	freeTextLbl := strings.TrimSpace(freeTextLabel)
+	if allowFreeText {
+		if freeTextLbl == "" {
+			if len(options) > 0 {
+				freeTextLbl = "Other notes (optional)"
+			} else {
+				freeTextLbl = "Your answer"
+			}
+		}
+		if utf8.RuneCountInString(freeTextLbl) > MaxTextLength {
+			return "", fmt.Errorf("free_text_label exceeds %d characters", MaxTextLength)
+		}
+	}
+
+	bodyChildren := []string{"badge_row", "question"}
+	components := []map[string]any{
+		{"id": "badge_row", "component": "Row", "children": []string{"badge"}, "align": "center"},
+		{"id": "badge", "component": "Text", "text": "Question", "variant": "caption"},
+		{"id": "question", "component": "Text", "text": map[string]any{"@path": "/qa/question"}},
+	}
+
+	if len(optMaps) > 0 {
 		variant := "mutuallyExclusive"
+		label := "Select an option"
 		if multiSelect {
 			variant = "multipleSelection"
+			label = "Select options"
 		}
+		bodyChildren = append(bodyChildren, "choices")
 		components = append(components, map[string]any{
-			"id":        "choice",
-			"component": "ChoicePicker",
-			"value":     map[string]any{"@path": "/qa/choice"},
-			"variant":   variant,
-			"options":   optMaps,
+			"id":           "choices",
+			"component":    "ChoicePicker",
+			"label":        label,
+			"value":        map[string]any{"@path": "/qa/choice"},
+			"variant":      variant,
+			"displayStyle": "chips",
+			"options":      optMaps,
 		})
-		children = append(children, "choice")
 	}
-
+	if len(optMaps) > 0 && allowFreeText {
+		bodyChildren = append(bodyChildren, "divider")
+		components = append(components, map[string]any{
+			"id": "divider", "component": "Divider", "axis": "horizontal",
+		})
+	}
 	if allowFreeText {
-		lbl := strings.TrimSpace(freeTextLabel)
-		if lbl == "" {
-			lbl = "Other / details"
-		}
+		bodyChildren = append(bodyChildren, "other")
 		components = append(components, map[string]any{
-			"id":        "other",
-			"component": "TextField",
-			"value":     map[string]any{"@path": "/qa/other"},
-			"label":     lbl,
-			"variant":   "shortText",
+			"id":          "other",
+			"component":   "TextField",
+			"value":       map[string]any{"@path": "/qa/other"},
+			"label":       freeTextLbl,
+			"placeholder": "Type your answer...",
+			"variant":     "shortText",
 		})
-		children = append(children, "other")
 	}
-
+	bodyChildren = append(bodyChildren, "actions")
 	components = append(components,
-		map[string]any{"id": "submit_label", "component": "Text", "text": "Submit", "variant": "body"},
+		map[string]any{"id": "actions", "component": "Row", "children": []string{"submit"}, "justify": "end"},
+		map[string]any{"id": "submit_label", "component": "Text", "text": "Submit"},
 		map[string]any{
 			"id":        "submit",
 			"component": "Button",
@@ -802,12 +1033,10 @@ func (c *SurfaceCollector) AddQuestion(question string, options []QuestionOption
 			},
 		},
 	)
-	children = append(children, "submit")
-	components = append(components, map[string]any{
-		"id":        "layout",
-		"component": "Column",
-		"children":  children,
-	})
+	components = append([]map[string]any{
+		{"id": "root", "component": "Card", "child": "body"},
+		{"id": "body", "component": "Column", "children": bodyChildren},
+	}, components...)
 
 	ops := []map[string]any{
 		{
@@ -837,6 +1066,8 @@ func (c *SurfaceCollector) AddQuestion(question string, options []QuestionOption
 }
 
 // AddSurface validates and collects a render_a2ui call (either full operations or shorthand components+dataModel).
+// Full createSurface operations have their surfaceId rewritten to ui_<runId> so sf-api cannot
+// collide with earlier-session surfaces (spec 2.3.6).
 func (c *SurfaceCollector) AddSurface(ops []map[string]any, components []map[string]any, dataModel map[string]any) (string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -848,10 +1079,7 @@ func (c *SurfaceCollector) AddSurface(ops []map[string]any, components []map[str
 	effective := ops
 	if len(effective) == 0 && len(components) > 0 {
 		c.uiCount++
-		sid := "ui_" + c.runID
-		if c.uiCount > 1 {
-			sid = fmt.Sprintf("ui_%s_%d", c.runID, c.uiCount)
-		}
+		sid := makePrefixedSurfaceID("ui", c.runID, c.uiCount)
 		createBody := map[string]any{
 			"surfaceId":  sid,
 			"catalogId":  BasicCatalogID,
@@ -863,6 +1091,10 @@ func (c *SurfaceCollector) AddSurface(ops []map[string]any, components []map[str
 		effective = []map[string]any{
 			{"version": Version, "createSurface": createBody},
 		}
+	} else if len(effective) > 0 && opsHaveCreateSurface(effective) {
+		c.uiCount++
+		sid := makePrefixedSurfaceID("ui", c.runID, c.uiCount)
+		effective = rewriteOpsSurfaceID(effective, sid)
 	}
 
 	sid, hasCreate, err := ValidateOperations(effective, c.allowed)
@@ -914,24 +1146,37 @@ func FormatActionMessage(action *contracts.SFA2UIAction) string {
 	if action == nil {
 		return ""
 	}
-	if action.UserAction.Name == "sf_qa_skip" {
-		return fmt.Sprintf("[A2UI action] The user skipped the question on surface %s.", action.UserAction.SurfaceID)
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "[A2UI action] name=%s surfaceId=%s sourceComponentId=%s",
-		action.UserAction.Name, action.UserAction.SurfaceID, action.UserAction.SourceComponentID)
-	if strings.TrimSpace(action.UserAction.UserMessage) != "" {
-		fmt.Fprintf(&b, " userMessage=%q", action.UserAction.UserMessage)
-	}
+	contextJSON := "{}"
 	if len(action.UserAction.Context) > 0 {
 		if raw, err := json.Marshal(action.UserAction.Context); err == nil {
-			fmt.Fprintf(&b, " context=%s", string(raw))
+			contextJSON = string(raw)
 		}
 	}
+	var b strings.Builder
+	if action.UserAction.Name == "sf_qa_skip" {
+		fmt.Fprintf(&b, "[A2UI action] The user skipped the question (\"sf_qa_skip\") on surface %s.\n", action.UserAction.SurfaceID)
+		fmt.Fprintf(&b, "Resolved context: %s\n", contextJSON)
+		if len(action.DataModel) > 0 {
+			if raw, err := json.Marshal(action.DataModel); err == nil {
+				fmt.Fprintf(&b, "Surface data model: %s\n", string(raw))
+			}
+		}
+		b.WriteString("Proceed with sensible defaults.")
+		return b.String()
+	}
+	fmt.Fprintf(&b, "[A2UI action] The user submitted %q on surface %s.\n", action.UserAction.Name, action.UserAction.SurfaceID)
+	if src := action.UserAction.SourceComponentID; strings.TrimSpace(src) != "" {
+		fmt.Fprintf(&b, "Source component: %s\n", src)
+	}
+	if msg := action.UserAction.UserMessage; strings.TrimSpace(msg) != "" {
+		fmt.Fprintf(&b, "User message: %q\n", msg)
+	}
+	fmt.Fprintf(&b, "Resolved context: %s\n", contextJSON)
 	if len(action.DataModel) > 0 {
 		if raw, err := json.Marshal(action.DataModel); err == nil {
-			fmt.Fprintf(&b, " dataModel=%s", string(raw))
+			fmt.Fprintf(&b, "Surface data model: %s\n", string(raw))
 		}
 	}
+	b.WriteString("Continue the task using this answer.")
 	return b.String()
 }

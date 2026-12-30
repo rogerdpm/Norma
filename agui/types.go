@@ -180,7 +180,9 @@ type RunAgentInput struct {
 }
 
 // ParseSFRuntime extracts and validates forwardedProps.sf_runtime (returns nil, nil if absent).
-// Malformed a2ui sub-objects are silently coerced to nil. Validation errors never leak session_token.
+// Malformed or wrongly typed a2ui capabilities are treated as unsupported (nil) per
+// a2ui-over-agui-spec §3.6 — they must not fail the whole request with HTTP 400.
+// Validation errors never leak session_token.
 func ParseSFRuntime(forwardedProps map[string]any) (*contracts.SFRuntimeConfig, error) {
 	if forwardedProps == nil {
 		return nil, nil
@@ -199,8 +201,22 @@ func ParseSFRuntime(forwardedProps map[string]any) (*contracts.SFRuntimeConfig, 
 		cp[k] = v
 	}
 	if a2uiRaw, ok := cp["a2ui"]; ok && a2uiRaw != nil {
-		if _, isObj := a2uiRaw.(map[string]any); !isObj {
+		a2uiObj, isObj := a2uiRaw.(map[string]any)
+		if !isObj {
 			delete(cp, "a2ui")
+		} else {
+			// Wrongly typed fields (e.g. "enabled":"yes") must not 400 the run.
+			encoded, encErr := json.Marshal(a2uiObj)
+			var caps contracts.SFA2UICapabilities
+			if encErr != nil || json.Unmarshal(encoded, &caps) != nil {
+				delete(cp, "a2ui")
+			} else {
+				clean, _ := json.Marshal(caps)
+				var cleanMap map[string]any
+				if json.Unmarshal(clean, &cleanMap) == nil {
+					cp["a2ui"] = cleanMap
+				}
+			}
 		}
 	}
 	b, err := json.Marshal(cp)
