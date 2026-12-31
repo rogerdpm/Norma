@@ -604,3 +604,128 @@ func TestRedactionOfTokensAndGitHubPrefixes(t *testing.T) {
 		}
 	}
 }
+
+func TestReviewFixes_DotGitSwitchFetchWorkflowsCleanupAndDiffBounds(t *testing.T) {
+	// 1. Case-insensitive .git checkout_dir rejection.
+	for _, dir := range []string{".git", ".GIT", ".Git"} {
+		if err := contracts.ValidateCheckoutDir(dir); err == nil {
+			t.Errorf("expected ValidateCheckoutDir(%q) to fail", dir)
+		}
+	}
+
+	bin := buildNormaBinary(t)
+	tok := "tok-review-fixes"
+	p := newStubGitProxy(t, "gitc_rev", tok)
+	p.createRepo("acme/rev", false, map[string]map[string]string{
+		"main": {
+			"README.md":                "# original\n",
+			".github/workflows/ci.yml": "name: ci\n",
+		},
+	})
+
+	opts := gitops.DefaultOptions()
+	opts.CredentialHelperCmd = bin + " git-credential-helper"
+
+	// 2. Early CheckoutAll failure (invalid branch failing git check-ref-format) removes runDir.
+	earlyRunDir := filepath.Join(t.TempDir(), "early-fail-run")
+	badBranchCfg := baseGitConfig(p, contracts.SFGitRepository{
+		ID: "r_bad", ConnectionID: "gitc_rev", Host: "github.com",
+		FullName: "acme/rev", CloneURL: p.cloneURL("acme/rev"),
+		APIBaseURL:    p.proxyBaseURL() + "/gitapi-gitc_rev",
+		DefaultBranch: "bad..branch", Ref: "bad..branch", Access: "write", CheckoutDir: "rev",
+	})
+	if _, err := gitops.CheckoutAll(context.Background(), earlyRunDir, badBranchCfg, tok, opts, nil); err == nil {
+		t.Fatal("expected CheckoutAll to fail on invalid branch name")
+	}
+	if _, err := os.Stat(earlyRunDir); !os.IsNotExist(err) {
+		t.Fatalf("expected early failed CheckoutAll to clean up runDir %s", earlyRunDir)
+	}
+
+	// Normal checkout for tool tests.
+	runDir := filepath.Join(t.TempDir(), "rev-run")
+	cfg := baseGitConfig(p, contracts.SFGitRepository{
+		ID: "r_rev", ConnectionID: "gitc_rev", Host: "github.com",
+		FullName: "acme/rev", CloneURL: p.cloneURL("acme/rev"),
+		APIBaseURL:    p.proxyBaseURL() + "/gitapi-gitc_rev",
+		DefaultBranch: "main", Ref: "main", Access: "write", AllowWorkflows: false, CheckoutDir: "rev",
+	})
+	mgr, err := gitops.CheckoutAll(context.Background(), runDir, cfg, tok, opts, nil)
+	if err != nil {
+		t.Fatalf("CheckoutAll: %v", err)
+	}
+	defer mgr.Cleanup()
+
+	reg := tool.NewRegistry(gitops.Tools(mgr)...)
+	repoDir := filepath.Join(runDir, "rev")
+
+	// 3. git_branch uses `git switch` so a missing branch matching a tracked file fails and preserves local edits.
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# dirty edit\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	brRes := callTool(t, reg, "git_branch", map[string]any{"repository": "rev", "name": "README.md"})
+	if !brRes.IsError {
+		t.Fatalf("expected git_branch on non-existent branch named README.md to fail, got: %s", brRes.Content[0].Text)
+	}
+	content, err := os.ReadFile(filepath.Join(repoDir, "README.md"))
+	if err != nil || string(content) != "# dirty edit\n" {
+		t.Fatalf("local edit to README.md was clobbered: %q (err=%v)", string(content), err)
+	}
+
+	// 4. git_diff bounds subprocess output cleanly and appends truncation notice for >32 KiB diffs.
+	big := strings.Repeat("0123456789abcdef0123456789abcdef\n", 2000) // ~66 KiB
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte(big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	diffRes := callTool(t, reg, "git_diff", map[string]any{"repository": "rev"})
+	if diffRes.IsError || !strings.Contains(diffRes.Content[0].Text, "diff truncated at 32 KiB") {
+		t.Fatalf("expected truncated diff notice, got isErr=%v len=%d", diffRes.IsError, len(diffRes.Content[0].Text))
+	}
+	// Restore README.md cleanly.
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# original\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Non-ASCII workflow path is caught by --no-renames -z on git_commit.
+	if err := os.WriteFile(filepath.Join(repoDir, ".github", "workflows", "ci-é.yml"), []byte("name: utf8\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wfCommit := callTool(t, reg, "git_commit", map[string]any{"repository": "rev", "message": "add non-ascii workflow"})
+	if !wfCommit.IsError || !strings.Contains(wfCommit.Content[0].Text, gitops.WorkflowsDisallowedMessage) {
+		t.Fatalf("expected non-ASCII workflow commit refusal, got: %s", wfCommit.Content[0].Text)
+	}
+	_ = os.Remove(filepath.Join(repoDir, ".github", "workflows", "ci-é.yml"))
+
+	// 6. Renaming a workflow file out of .github/workflows/ is caught by --no-renames -z.
+	if err := os.Rename(filepath.Join(repoDir, ".github", "workflows", "ci.yml"), filepath.Join(repoDir, "moved-ci.yml")); err != nil {
+		t.Fatal(err)
+	}
+	renCommit := callTool(t, reg, "git_commit", map[string]any{"repository": "rev", "message": "rename workflow"})
+	if !renCommit.IsError || !strings.Contains(renCommit.Content[0].Text, gitops.WorkflowsDisallowedMessage) {
+		t.Fatalf("expected renamed workflow commit refusal, got: %s", renCommit.Content[0].Text)
+	}
+	// Restore ci.yml and remove moved-ci.yml cleanly.
+	_ = os.Rename(filepath.Join(repoDir, "moved-ci.yml"), filepath.Join(repoDir, ".github", "workflows", "ci.yml"))
+	_ = exec.Command("git", "-C", repoDir, "reset", "--hard", "HEAD").Run()
+
+	// 7. git_fetch with branch omitted updates refs/remotes/origin/main so git_status reflects behind 1.
+	p.pushExternalCommit("acme/rev", "main", "upstream.txt", "from upstream\n")
+	fetchRes := callTool(t, reg, "git_fetch", map[string]any{"repository": "rev"})
+	if fetchRes.IsError {
+		t.Fatalf("git_fetch failed: %s", fetchRes.Content[0].Text)
+	}
+	statusRes := callTool(t, reg, "git_status", map[string]any{"repository": "rev"})
+	if statusRes.IsError || !strings.Contains(statusRes.Content[0].Text, "behind 1") {
+		t.Fatalf("expected git_status to show 'behind 1' after default git_fetch, got: %s", statusRes.Content[0].Text)
+	}
+
+	// 8. git_push fails closed if workflow diff inspection fails (e.g., corrupted/missing InitialSHA).
+	checked, err := mgr.ResolveRepo("rev")
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked.InitialSHA = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"
+	pushRes := callTool(t, reg, "git_push", map[string]any{"repository": "rev"})
+	if !pushRes.IsError || !strings.Contains(pushRes.Content[0].Text, "Error verifying workflow policy before push") {
+		t.Fatalf("expected fail-closed workflow inspection error on git_push, got: %s", pushRes.Content[0].Text)
+	}
+}

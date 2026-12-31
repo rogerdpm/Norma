@@ -207,7 +207,7 @@ func ValidateCheckoutDir(dir string) error {
 	if dir == "" || len(dir) > MaxCheckoutDirLength {
 		return fmt.Errorf("must be 1..%d characters", MaxCheckoutDirLength)
 	}
-	if dir == "." || dir == ".." || dir == ".git" || strings.HasPrefix(dir, "-") {
+	if dir == "." || dir == ".." || strings.EqualFold(dir, ".git") || strings.HasPrefix(dir, "-") {
 		return fmt.Errorf("disallowed value %q", dir)
 	}
 	if !checkoutDirRe.MatchString(dir) {

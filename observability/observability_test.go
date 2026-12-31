@@ -1,7 +1,9 @@
 package observability
 
 import (
+	"encoding/base64"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 )
@@ -101,5 +103,68 @@ func TestOperationAndLLMSpansAndMetrics(t *testing.T) {
 	snap := m.Snapshot()
 	if snap[MetricRunSuccess] != 1 || snap[MetricToolCallCount+":completed"] != 1 {
 		t.Errorf("unexpected metrics snapshot: %v", snap)
+	}
+}
+
+func TestStreamRedactorAcrossChunkBoundaries(t *testing.T) {
+	tok := "eddsa-session-secret-token-99"
+	b64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
+
+	cases := []struct {
+		name      string
+		chunks    []string
+		forbidden []string
+		wantSub   string
+	}{
+		{
+			name:      "split_github_prefix",
+			chunks:    []string{"Found ", "ghs_", "abc123456789", " in output."},
+			forbidden: []string{"ghs_", "abc123456789"},
+			wantSub:   "Found [REDACTED] in output.",
+		},
+		{
+			name:      "split_session_token_byte_by_byte",
+			chunks:    strings.Split("leak="+tok+" done", ""),
+			forbidden: []string{tok},
+			wantSub:   "leak=[REDACTED] done",
+		},
+		{
+			name:      "split_basic_base64_token",
+			chunks:    []string{"hdr: ", b64[:12], b64[12:25], b64[25:], "!"},
+			forbidden: []string{b64},
+			wantSub:   "hdr: [REDACTED]!",
+		},
+		{
+			name:      "split_authorization_header",
+			chunks:    []string{"Auth", "orization: Bear", "er eyJsecret", "1234567890\nok"},
+			forbidden: []string{"eyJsecret", "1234567890"},
+			wantSub:   "Authorization: [REDACTED]\nok",
+		},
+		{
+			name:      "split_url_userinfo_and_utf8",
+			chunks:    []string{"café ", "https://user:", "pass123", "@example.com/repo"},
+			forbidden: []string{"user:pass123", "pass123"},
+			wantSub:   "café https://[REDACTED]@example.com/repo",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewStreamRedactor(tok)
+			var out strings.Builder
+			for _, ch := range tc.chunks {
+				out.WriteString(r.Write(ch))
+			}
+			out.WriteString(r.Flush())
+			got := out.String()
+			for _, f := range tc.forbidden {
+				if strings.Contains(got, f) {
+					t.Errorf("secret fragment %q leaked in %q", f, got)
+				}
+			}
+			if got != tc.wantSub {
+				t.Errorf("got %q, want %q", got, tc.wantSub)
+			}
+		})
 	}
 }

@@ -101,9 +101,23 @@ func validateRepoRelPath(p string) (string, error) {
 	return p, nil
 }
 
+func splitNULPaths(out string) []string {
+	if out == "" {
+		return nil
+	}
+	parts := strings.Split(out, "\x00")
+	paths := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if p != "" {
+			paths = append(paths, p)
+		}
+	}
+	return paths
+}
+
 func touchesWorkflows(paths []string) bool {
 	for _, p := range paths {
-		clean := strings.TrimPrefix(strings.TrimSpace(p), "./")
+		clean := strings.TrimPrefix(p, "./")
 		low := strings.ToLower(clean)
 		if low == ".github/workflows" || strings.HasPrefix(low, ".github/workflows/") {
 			return true
@@ -202,10 +216,11 @@ func newGitDiffTool(mgr *RunManager) tool.CoreTool {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
 			res, err := runGit(ctx, gitExecSpec{
-				Dir:     repo.Dir,
-				HomeDir: mgr.homeDir,
-				Args:    gitArgs,
-				Timeout: mgr.opts.CloneTimeout,
+				Dir:            repo.Dir,
+				HomeDir:        mgr.homeDir,
+				Args:           gitArgs,
+				Timeout:        mgr.opts.CloneTimeout,
+				MaxStdoutBytes: maxDiffBytes + 4096,
 			})
 			if err != nil || res.ExitCode != 0 {
 				return tool.Errorf("Error: " + mgr.redactErr(res.Stderr)), nil
@@ -214,8 +229,11 @@ func newGitDiffTool(mgr *RunManager) tool.CoreTool {
 			if out == "" {
 				return tool.Text("(no diff)"), nil
 			}
-			if len(out) > maxDiffBytes {
-				cut := maxDiffBytes
+			if len(out) > maxDiffBytes || res.StdoutTruncated {
+				cut := len(out)
+				if cut > maxDiffBytes {
+					cut = maxDiffBytes
+				}
 				for cut > 0 && (out[cut]&0xC0) == 0x80 {
 					cut--
 				}
@@ -337,10 +355,11 @@ func newGitFetchTool(mgr *RunManager) tool.CoreTool {
 			if args.Deepen > 0 {
 				gitArgs = append(gitArgs, "--deepen="+strconv.Itoa(args.Deepen))
 			}
-			gitArgs = append(gitArgs, "--", repo.Spec.CloneURL)
-			if args.Branch != "" {
-				gitArgs = append(gitArgs, "refs/heads/"+args.Branch+":refs/remotes/origin/"+args.Branch)
+			fetchBranch := args.Branch
+			if fetchBranch == "" {
+				fetchBranch = repo.EffectiveRef
 			}
+			gitArgs = append(gitArgs, "--", repo.Spec.CloneURL, "+refs/heads/"+fetchBranch+":refs/remotes/origin/"+fetchBranch)
 
 			res, err := runGit(ctx, gitExecSpec{
 				Dir:              repo.Dir,
@@ -408,9 +427,9 @@ func newGitBranchTool(mgr *RunManager) tool.CoreTool {
 
 			var gitArgs []string
 			if args.Create {
-				gitArgs = []string{"checkout", "-b", args.Name}
+				gitArgs = []string{"switch", "-c", args.Name}
 			} else {
-				gitArgs = []string{"checkout", args.Name}
+				gitArgs = []string{"switch", args.Name}
 			}
 			res, err := runGit(ctx, gitExecSpec{
 				Dir:     repo.Dir,
@@ -495,22 +514,20 @@ func newGitCommitTool(mgr *RunManager) tool.CoreTool {
 				return tool.Errorf("Error staging files: " + mgr.redactErr(addRes.Stderr)), nil
 			}
 
-			// Check staged files list.
+			// Check staged files list using NUL-delimited, rename-disabled output so quoted/renamed paths cannot bypass policy.
 			stagedRes, err := runGit(ctx, gitExecSpec{
 				Dir:     repo.Dir,
 				HomeDir: mgr.homeDir,
-				Args:    []string{"diff", "--cached", "--name-only"},
+				Args:    []string{"diff", "--cached", "--name-only", "--no-renames", "-z"},
 				Timeout: 10 * time.Second,
 			})
 			if err != nil || stagedRes.ExitCode != 0 {
 				return tool.Errorf("Error inspecting staged changes: " + mgr.redactErr(stagedRes.Stderr)), nil
 			}
-			var stagedFiles []string
-			for _, line := range strings.Split(stagedRes.Stdout, "\n") {
-				if s := strings.TrimSpace(line); s != "" {
-					stagedFiles = append(stagedFiles, s)
-				}
+			if stagedRes.StdoutTruncated {
+				return tool.Errorf("Error inspecting staged changes: changed file list exceeded inspection buffer limit"), nil
 			}
+			stagedFiles := splitNULPaths(stagedRes.Stdout)
 			if len(stagedFiles) == 0 {
 				return tool.Text("Nothing to commit, working tree clean."), nil
 			}
@@ -607,12 +624,13 @@ func newGitPushTool(mgr *RunManager) tool.CoreTool {
 			}
 
 			// Verify workflow file policy against diff between initial checkout and HEAD (§4.6).
+			// Fail closed on inspection errors or buffer overflow so allow_workflows=false cannot be bypassed.
 			if !repo.Spec.AllowWorkflows {
 				var diffArgs []string
 				if repo.InitialSHA != "" {
-					diffArgs = []string{"diff", "--name-only", repo.InitialSHA + "..HEAD"}
+					diffArgs = []string{"diff", "--name-only", "--no-renames", "-z", repo.InitialSHA + "..HEAD"}
 				} else {
-					diffArgs = []string{"ls-tree", "-r", "--name-only", "HEAD"}
+					diffArgs = []string{"ls-tree", "-r", "--name-only", "-z", "HEAD"}
 				}
 				dRes, derr := runGit(ctx, gitExecSpec{
 					Dir:     repo.Dir,
@@ -620,10 +638,14 @@ func newGitPushTool(mgr *RunManager) tool.CoreTool {
 					Args:    diffArgs,
 					Timeout: 10 * time.Second,
 				})
-				if derr == nil && dRes.ExitCode == 0 {
-					if touchesWorkflows(strings.Split(dRes.Stdout, "\n")) {
-						return tool.Errorf(WorkflowsDisallowedMessage), nil
-					}
+				if derr != nil || dRes.ExitCode != 0 {
+					return tool.Errorf("Error verifying workflow policy before push: " + mgr.redactErr(dRes.Stderr)), nil
+				}
+				if dRes.StdoutTruncated {
+					return tool.Errorf("Error verifying workflow policy before push: changed file list exceeded inspection buffer limit"), nil
+				}
+				if touchesWorkflows(splitNULPaths(dRes.Stdout)) {
+					return tool.Errorf(WorkflowsDisallowedMessage), nil
 				}
 			}
 

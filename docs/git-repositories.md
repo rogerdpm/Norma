@@ -4,9 +4,9 @@ Norma (`norma serve`) implements the Software Factory Git Repositories harness c
 
 ## Compatibility
 
-- If `sf_runtime`, `sf_runtime.git`, or `sf_runtime.git.repositories` is absent/null/empty, Norma performs no git operations, registers no `git_*` tools, and leaves prompts and cleanup unchanged.
+- If `sf_runtime` or `sf_runtime.git` is absent or `null`, or `sf_runtime.git.repositories` is an empty array (`[]`), Norma performs no git operations, registers no `git_*` tools, and leaves prompts and cleanup unchanged.
 - Unknown fields at every level of `sf_runtime.git` are ignored.
-- Invalid `sf_runtime.git` payloads (unsupported/missing `version`, non-object `git`, missing `repositories`, invalid `checkout_dir`/`full_name`/`clone_url`/branch, duplicate dirs/IDs, >20 repositories) fail with HTTP `400 VALIDATION_ERROR` before contacting the model.
+- Invalid `sf_runtime.git` payloads (unsupported/missing `version`, non-object `git`, missing or null `repositories`, invalid `checkout_dir`/`full_name`/`clone_url`/branch, duplicate dirs/IDs, >20 repositories) fail with HTTP `400 VALIDATION_ERROR` before contacting the model.
 
 ## Configuration Environment Variables
 
@@ -34,10 +34,10 @@ Rules enforced by the tools:
 - `.github/workflows/` changes are rejected on commit and push unless `allow_workflows: true` on a write repository.
 - Pushes always target `HEAD:refs/heads/<branch>` on the payload's `clone_url` — no force push, tags, mirror push, or branch deletion.
 
-## Security Model & `local_path` Caveat
+## Security Model & Native Tools / Sandbox Caveat
 
 - **No GitHub credentials in Norma:** Only `sf_runtime.session_token` is held in run memory and passed to network git commands as HTTP Basic (`x-access-token:<session_token>`) via a Linux anonymous `memfd_create` file descriptor (passed on FD 3 via `exec.Cmd.ExtraFiles`) and the hidden `norma git-credential-helper` subcommand, which verifies `protocol`, `host`, and `path` before answering via `pread`.
 - **Trusted git overrides:** Every git subprocess runs without a shell, with a minimal allowlisted environment and `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.file.allow=never -c protocol.ext.allow=never -c http.followRedirects=false -c submodule.recurse=false -c commit.gpgsign=false -c tag.gpgsign=false`.
 - **Process hardening:** `norma serve` sets `prctl(PR_SET_DUMPABLE, 0)` on Linux at startup.
-- **Redaction & cleanup:** `observability.RedactOutput` scrubs the session token, its Basic-auth base64 encoding, `Authorization` headers, and GitHub token prefixes (`ghs_`, `ghp_`, `ghu_`, `ghr_`, `github_pat_`) from tool outputs and AG-UI events (stderr capped at 2 KiB). Private temp dirs (hooks/HOME) and the run directory are deleted before emitting the terminal event.
-- **Sandbox note:** `HARNESS_SANDBOX_BACKEND=local_path` confines file tools within the harness process user; runs that enable agent shell access (`HARNESS_ENABLE_NATIVE_TOOLS`) should use `HARNESS_SANDBOX_BACKEND=docker_sandbox` (with `--network none`), and Docker sandboxes never receive `session_token`.
+- **Redaction & cleanup:** `observability.RedactOutput` and `observability.StreamRedactor` scrub the session token, its Basic-auth base64 encoding, `Authorization` headers, and GitHub token prefixes (`ghs_`, `ghp_`, `ghu_`, `ghr_`, `github_pat_`) across tool outputs, streaming deltas, and AG-UI events (stderr capped at 2 KiB). Private temp dirs (hooks/HOME) and the run directory are deleted before emitting the terminal event.
+- **Native tools & sandbox note:** `HARNESS_SANDBOX_BACKEND=local_path` confines Norma's workspace file tools within the harness process user. Note that enabling `HARNESS_ENABLE_NATIVE_TOOLS=true` attaches Norma's in-process `tool.DefaultTools` (including a host bash tool) which currently execute directly inside the harness process rather than inside `docker_sandbox`—exposing the harness OS user and bypassing `sandbox.FileWritePolicy`. Keep `HARNESS_ENABLE_NATIVE_TOOLS=false` (the default) for Git-enabled runs until native tool execution is routed through `docker_sandbox`.

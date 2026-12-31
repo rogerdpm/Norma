@@ -351,6 +351,19 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 	var finalText strings.Builder
 	var term *harness.Terminal
 	var streamErr error
+	var textRedactor *observability.StreamRedactor
+	if sessionToken != "" || gitMgr != nil {
+		textRedactor = observability.NewStreamRedactor(sessionToken)
+	}
+	flushText := func() {
+		if textRedactor == nil {
+			return
+		}
+		if rem := textRedactor.Flush(); rem != "" {
+			finalText.WriteString(rem)
+			evCh <- contracts.HarnessEvent{Kind: contracts.EventTextDelta, TextDelta: rem}
+		}
+	}
 
 	for ev, err := range sess.PromptMessages(runCtx, llmMsgs) {
 		if err != nil {
@@ -360,12 +373,15 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 		switch ev.Kind {
 		case harness.KindText:
 			delta := ev.Text
-			if sessionToken != "" {
-				delta = observability.RedactOutput(delta, sessionToken)
+			if textRedactor != nil {
+				delta = textRedactor.Write(delta)
 			}
-			finalText.WriteString(delta)
-			evCh <- contracts.HarnessEvent{Kind: contracts.EventTextDelta, TextDelta: delta}
+			if delta != "" {
+				finalText.WriteString(delta)
+				evCh <- contracts.HarnessEvent{Kind: contracts.EventTextDelta, TextDelta: delta}
+			}
 		case harness.KindToolUse:
+			flushText()
 			if ev.ToolUse != nil {
 				var args map[string]any
 				_ = json.Unmarshal(ev.ToolUse.Input, &args)
@@ -383,7 +399,7 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 					sum.WriteString(b.Text)
 				}
 				summary := sum.String()
-				if sessionToken != "" {
+				if sessionToken != "" || gitMgr != nil {
 					summary = observability.RedactOutput(summary, sessionToken)
 				}
 				evCh <- contracts.HarnessEvent{
@@ -393,9 +409,11 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 				}
 			}
 		case harness.KindResult:
+			flushText()
 			term = ev.Terminal
 		}
 	}
+	flushText()
 
 	// Clean up repository checkouts and private temp directories before emitting terminal event (§4.8).
 	if gitMgr != nil {

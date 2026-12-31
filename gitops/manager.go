@@ -124,6 +124,19 @@ func CheckoutAll(
 	emit EventEmitter,
 ) (*RunManager, error) {
 	opts = opts.withDefaults()
+	var privateDir string
+	success := false
+	defer func() {
+		if !success {
+			if privateDir != "" {
+				_ = os.RemoveAll(privateDir)
+			}
+			if runDir != "" {
+				_ = os.RemoveAll(runDir)
+			}
+		}
+	}()
+
 	if err := CheckGitInstalled(); err != nil {
 		return nil, &CheckoutError{Message: "git_checkout_failed: " + err.Error()}
 	}
@@ -132,7 +145,8 @@ func CheckoutAll(
 	}
 	_ = os.Chmod(runDir, 0o700) // #nosec G302 -- directory requires owner execute bit for traversal
 
-	privateDir, err := os.MkdirTemp("", "norma-git-run-*")
+	var err error
+	privateDir, err = os.MkdirTemp("", "norma-git-run-*")
 	if err != nil {
 		return nil, &CheckoutError{Message: fmt.Sprintf("git_checkout_failed: create private temp dir: %v", err)}
 	}
@@ -140,23 +154,19 @@ func CheckoutAll(
 	homeDir := filepath.Join(privateDir, "home")
 	hooksRoot := filepath.Join(privateDir, "hooks")
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
-		_ = os.RemoveAll(privateDir)
 		return nil, &CheckoutError{Message: fmt.Sprintf("git_checkout_failed: create private home dir: %v", err)}
 	}
 	if err := os.MkdirAll(hooksRoot, 0o700); err != nil {
-		_ = os.RemoveAll(privateDir)
 		return nil, &CheckoutError{Message: fmt.Sprintf("git_checkout_failed: create private hooks dir: %v", err)}
 	}
 
 	// Validate branch names with git check-ref-format --branch before cloning (§3.5).
 	for _, r := range gitCfg.Repositories {
 		if err := ValidateBranchWithGit(ctx, homeDir, r.DefaultBranch); err != nil {
-			_ = os.RemoveAll(privateDir)
 			return nil, &CheckoutError{Message: fmt.Sprintf("git_checkout_failed: invalid default_branch for %s: %v", r.FullName, err)}
 		}
 		if r.Ref != "" {
 			if err := ValidateBranchWithGit(ctx, homeDir, r.Ref); err != nil {
-				_ = os.RemoveAll(privateDir)
 				return nil, &CheckoutError{Message: fmt.Sprintf("git_checkout_failed: invalid ref for %s: %v", r.FullName, err)}
 			}
 		}
@@ -288,6 +298,7 @@ func CheckoutAll(
 			mgr.hasWrite = true
 		}
 	}
+	success = true
 	return mgr, nil
 }
 

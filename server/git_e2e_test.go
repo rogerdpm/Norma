@@ -266,7 +266,10 @@ func TestAGUI_GitEndToEndWithA2UIAndWritePush(t *testing.T) {
 					},
 					func(llm.CompletionRequest) []llm.StreamEvent {
 						return []llm.StreamEvent{
-							{Type: llm.SETextDelta, Text: "Fixed and pushed."},
+							{Type: llm.SETextDelta, Text: "Fixed and pushed. ghs_"},
+							{Type: llm.SETextDelta, Text: "splitsecret98765 "},
+							{Type: llm.SETextDelta, Text: tok[:10]},
+							{Type: llm.SETextDelta, Text: tok[10:] + " done."},
 							{Type: llm.SEMessageDelta, StopReason: "end_turn"},
 							{Type: llm.SEMessageStop},
 						}
@@ -376,10 +379,15 @@ func TestAGUI_GitEndToEndWithA2UIAndWritePush(t *testing.T) {
 				}
 			}
 
-			// Token scan across SSE and system prompt.
+			// Token scan across SSE and system prompt (including split-chunk streaming deltas).
 			basicB64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
-			if strings.Contains(sse, tok) || strings.Contains(sse, basicB64) {
-				t.Error("session token leaked into SSE events")
+			for _, leak := range []string{tok, basicB64, "ghs_", "splitsecret98765"} {
+				if strings.Contains(sse, leak) {
+					t.Errorf("secret %q leaked into SSE events", leak)
+				}
+			}
+			if !strings.Contains(sse, "[REDACTED]") {
+				t.Errorf("expected [REDACTED] placeholder in SSE output")
 			}
 			if strings.Contains(sysPrompt, tok) || strings.Contains(sysPrompt, basicB64) {
 				t.Error("session token leaked into system prompt")

@@ -15,7 +15,49 @@ import (
 	"time"
 )
 
-const sigkillGrace = 2 * time.Second
+const (
+	sigkillGrace          = 2 * time.Second
+	defaultMaxStdoutBytes = 1 << 20  // 1 MiB cap for general git stdout
+	defaultMaxStderrBytes = 64 << 10 // 64 KiB cap for git stderr before 2 KiB redaction truncation
+)
+
+// limitedBuffer captures at most maxBytes into an internal bytes.Buffer while
+// draining any excess bytes so the child process never blocks on a full pipe.
+type limitedBuffer struct {
+	buf       bytes.Buffer
+	maxBytes  int
+	truncated bool
+}
+
+func newLimitedBuffer(maxBytes int) *limitedBuffer {
+	if maxBytes <= 0 {
+		maxBytes = defaultMaxStdoutBytes
+	}
+	return &limitedBuffer{maxBytes: maxBytes}
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	n := len(p)
+	if n == 0 {
+		return 0, nil
+	}
+	rem := l.maxBytes - l.buf.Len()
+	if rem > 0 {
+		if n <= rem {
+			_, _ = l.buf.Write(p)
+			return n, nil
+		}
+		_, _ = l.buf.Write(p[:rem])
+		l.truncated = true
+		return n, nil
+	}
+	l.truncated = true
+	return n, nil
+}
+
+func (l *limitedBuffer) String() string {
+	return l.buf.String()
+}
 
 // trustedGitConfigFlags returns the security overrides prepended to every
 // harness git command (§5).
@@ -42,14 +84,18 @@ type gitExecSpec struct {
 	SessionToken     string
 	CredentialHelper string
 	KillCh           <-chan error // optional external abort (e.g. disk size limit)
+	MaxStdoutBytes   int          // optional stdout capture limit; defaults to defaultMaxStdoutBytes
+	MaxStderrBytes   int          // optional stderr capture limit; defaults to defaultMaxStderrBytes
 }
 
 type gitExecResult struct {
-	Stdout   string
-	Stderr   string
-	ExitCode int
-	TimedOut bool
-	KilledBy error
+	Stdout          string
+	Stderr          string
+	StdoutTruncated bool
+	StderrTruncated bool
+	ExitCode        int
+	TimedOut        bool
+	KilledBy        error
 }
 
 // CheckGitInstalled verifies that the git binary is on PATH.
@@ -139,9 +185,18 @@ func runGit(ctx context.Context, spec gitExecSpec) (gitExecResult, error) {
 		cmd.ExtraFiles = []*os.File{tokenFile}
 	}
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	maxOut := spec.MaxStdoutBytes
+	if maxOut <= 0 {
+		maxOut = defaultMaxStdoutBytes
+	}
+	maxErr := spec.MaxStderrBytes
+	if maxErr <= 0 {
+		maxErr = defaultMaxStderrBytes
+	}
+	stdout := newLimitedBuffer(maxOut)
+	stderr := newLimitedBuffer(maxErr)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	if err := cmd.Start(); err != nil {
 		return gitExecResult{}, err
@@ -152,23 +207,25 @@ func runGit(ctx context.Context, spec gitExecSpec) (gitExecResult, error) {
 
 	select {
 	case err := <-done:
-		return buildExecResult(stdout.String(), stderr.String(), err, false, nil), nil
+		return buildExecResult(stdout, stderr, err, false, nil), nil
 	case killReason := <-spec.KillCh:
 		err := terminateProcessGroup(cmd, done, sigkillGrace)
-		return buildExecResult(stdout.String(), stderr.String(), err, false, killReason), nil
+		return buildExecResult(stdout, stderr, err, false, killReason), nil
 	case <-cctx.Done():
 		err := terminateProcessGroup(cmd, done, sigkillGrace)
 		timedOut := errors.Is(cctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
-		return buildExecResult(stdout.String(), stderr.String(), err, timedOut, cctx.Err()), nil
+		return buildExecResult(stdout, stderr, err, timedOut, cctx.Err()), nil
 	}
 }
 
-func buildExecResult(stdout, stderr string, waitErr error, timedOut bool, killedBy error) gitExecResult {
+func buildExecResult(stdout, stderr *limitedBuffer, waitErr error, timedOut bool, killedBy error) gitExecResult {
 	res := gitExecResult{
-		Stdout:   stdout,
-		Stderr:   stderr,
-		TimedOut: timedOut,
-		KilledBy: killedBy,
+		Stdout:          stdout.String(),
+		Stderr:          stderr.String(),
+		StdoutTruncated: stdout.truncated,
+		StderrTruncated: stderr.truncated,
+		TimedOut:        timedOut,
+		KilledBy:        killedBy,
 	}
 	if waitErr == nil {
 		res.ExitCode = 0
