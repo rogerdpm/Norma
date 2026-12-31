@@ -14,6 +14,7 @@
 # Local docs / analysis notes
 docs/*
 !docs/gap-analysis.md
+!docs/git-repositories.md
 
 # Build outputs
 bin/

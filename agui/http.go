@@ -412,7 +412,11 @@ func streamFeed(w http.ResponseWriter, r *http.Request, feed *Feed, cfg Config) 
 				if !closeText() {
 					return
 				}
-				code := strings.ToUpper(strings.TrimSpace(ev.Category))
+				rawCat := strings.TrimSpace(ev.Category)
+				code := strings.ToUpper(rawCat)
+				if rawCat == "git_checkout_failed" {
+					code = "git_checkout_failed"
+				}
 				if code == "" {
 					code = "AGENT_ERROR"
 				}

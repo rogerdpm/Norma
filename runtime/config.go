@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/Autumn-27/norma/gitops"
 )
 
 // Config holds all HARNESS_* and SF_* runtime settings.
@@ -34,6 +36,16 @@ type Config struct {
 	GatewayServiceToken   string
 	AppVersion            string
 	EnableNativeBashTools bool
+
+	// Git checkout & limit settings (§4.3).
+	GitCloneDepth          int
+	GitCloneDepthSet       bool
+	GitCloneConcurrency    int
+	GitCloneTimeoutSecs    int
+	GitCheckoutTimeoutSecs int
+	GitMaxRepoMB           int64
+	GitMaxTotalMB          int64
+	GitCredentialHelper    string
 }
 
 // ConfigFromEnv loads Config from environment variables using agent_harnesses conventions.
@@ -84,28 +96,95 @@ func ConfigFromEnv() Config {
 			break
 		}
 	}
-	return Config{
-		Provider:              provider,
-		Model:                 model,
-		BaseURL:               strings.TrimSpace(os.Getenv("HARNESS_BASE_URL")),
-		APIKeyEnv:             strings.TrimSpace(os.Getenv("HARNESS_API_KEY_ENV")),
-		TimeoutMS:             timeoutMS,
-		MaxTurns:              maxTurns,
-		WorkspaceRoot:         wsRoot,
-		WorkspaceRootExplicit: wsSet,
-		SandboxBackend:        strings.TrimSpace(os.Getenv("HARNESS_SANDBOX_BACKEND")),
-		Environment:           envName,
-		TestIdentityEnabled:   parseBoolEnv(os.Getenv("HARNESS_TEST_IDENTITY_ENABLED")),
-		ApprovalTools:         ParseCSVSet(os.Getenv("HARNESS_APPROVAL_TOOLS")),
-		MCPConfigPath:         strings.TrimSpace(os.Getenv("HARNESS_MCP_CONFIG_PATH")),
-		Port:                  port,
-		ServiceToken:          strings.TrimSpace(os.Getenv("SF_HARNESS_SERVICE_TOKEN")),
-		ControlPlaneURL:       strings.TrimRight(strings.TrimSpace(os.Getenv("SF_CONTROL_PLANE_URL")), "/"),
-		TopologyServiceToken:  strings.TrimSpace(os.Getenv("SF_TOPOLOGY_SERVICE_TOKEN")),
-		GatewayServiceToken:   strings.TrimSpace(os.Getenv("SF_GATEWAY_SERVICE_TOKEN")),
-		AppVersion:            appVersion,
-		EnableNativeBashTools: parseBoolEnv(os.Getenv("HARNESS_ENABLE_NATIVE_TOOLS")),
+
+	gitDepth := 50
+	gitDepthSet := false
+	if raw, ok := os.LookupEnv("HARNESS_GIT_CLONE_DEPTH"); ok && strings.TrimSpace(raw) != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(raw)); err == nil && n >= 0 {
+			gitDepth = n
+			gitDepthSet = true
+		}
 	}
+	gitConcurrency := envInt("HARNESS_GIT_CLONE_CONCURRENCY", 3)
+	gitCloneTimeout := envInt("HARNESS_GIT_CLONE_TIMEOUT_SECONDS", 60)
+	gitCheckoutTimeout := envInt("HARNESS_GIT_CHECKOUT_TIMEOUT_SECONDS", 90)
+	gitMaxRepoMB := int64(envInt("HARNESS_GIT_MAX_REPO_MB", 500))
+	gitMaxTotalMB := int64(envInt("HARNESS_GIT_MAX_TOTAL_MB", 1024))
+
+	return Config{
+		Provider:               provider,
+		Model:                  model,
+		BaseURL:                strings.TrimSpace(os.Getenv("HARNESS_BASE_URL")),
+		APIKeyEnv:              strings.TrimSpace(os.Getenv("HARNESS_API_KEY_ENV")),
+		TimeoutMS:              timeoutMS,
+		MaxTurns:               maxTurns,
+		WorkspaceRoot:          wsRoot,
+		WorkspaceRootExplicit:  wsSet,
+		SandboxBackend:         strings.TrimSpace(os.Getenv("HARNESS_SANDBOX_BACKEND")),
+		Environment:            envName,
+		TestIdentityEnabled:    parseBoolEnv(os.Getenv("HARNESS_TEST_IDENTITY_ENABLED")),
+		ApprovalTools:          ParseCSVSet(os.Getenv("HARNESS_APPROVAL_TOOLS")),
+		MCPConfigPath:          strings.TrimSpace(os.Getenv("HARNESS_MCP_CONFIG_PATH")),
+		Port:                   port,
+		ServiceToken:           strings.TrimSpace(os.Getenv("SF_HARNESS_SERVICE_TOKEN")),
+		ControlPlaneURL:        strings.TrimRight(strings.TrimSpace(os.Getenv("SF_CONTROL_PLANE_URL")), "/"),
+		TopologyServiceToken:   strings.TrimSpace(os.Getenv("SF_TOPOLOGY_SERVICE_TOKEN")),
+		GatewayServiceToken:    strings.TrimSpace(os.Getenv("SF_GATEWAY_SERVICE_TOKEN")),
+		AppVersion:             appVersion,
+		EnableNativeBashTools:  parseBoolEnv(os.Getenv("HARNESS_ENABLE_NATIVE_TOOLS")),
+		GitCloneDepth:          gitDepth,
+		GitCloneDepthSet:       gitDepthSet,
+		GitCloneConcurrency:    gitConcurrency,
+		GitCloneTimeoutSecs:    gitCloneTimeout,
+		GitCheckoutTimeoutSecs: gitCheckoutTimeout,
+		GitMaxRepoMB:           gitMaxRepoMB,
+		GitMaxTotalMB:          gitMaxTotalMB,
+		GitCredentialHelper:    strings.TrimSpace(os.Getenv("HARNESS_GIT_CREDENTIAL_HELPER")),
+	}
+}
+
+// GitOptions builds gitops.Options from Config with contract v1 defaults.
+func (c Config) GitOptions() gitops.Options {
+	def := gitops.DefaultOptions()
+	opts := gitops.Options{
+		CloneDepth:          def.CloneDepth,
+		CloneDepthSet:       true,
+		CloneConcurrency:    c.GitCloneConcurrency,
+		CloneTimeout:        time.Duration(c.GitCloneTimeoutSecs) * time.Second,
+		CheckoutTimeout:     time.Duration(c.GitCheckoutTimeoutSecs) * time.Second,
+		MaxRepoMB:           c.GitMaxRepoMB,
+		MaxTotalMB:          c.GitMaxTotalMB,
+		DiskPollInterval:    def.DiskPollInterval,
+		CredentialHelperCmd: c.GitCredentialHelper,
+	}
+	if c.GitCloneDepthSet || c.GitCloneDepth > 0 {
+		opts.CloneDepth = c.GitCloneDepth
+	}
+	if opts.CloneConcurrency <= 0 {
+		opts.CloneConcurrency = def.CloneConcurrency
+	}
+	if opts.CloneTimeout <= 0 {
+		opts.CloneTimeout = def.CloneTimeout
+	}
+	if opts.CheckoutTimeout <= 0 {
+		opts.CheckoutTimeout = def.CheckoutTimeout
+	}
+	if opts.MaxRepoMB <= 0 {
+		opts.MaxRepoMB = def.MaxRepoMB
+	}
+	if opts.MaxTotalMB <= 0 {
+		opts.MaxTotalMB = def.MaxTotalMB
+	}
+	return opts
+}
+
+func envInt(key string, def int) int {
+	if raw := strings.TrimSpace(os.Getenv(key)); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
 }
 
 // DefaultTimeout returns the configured run timeout duration.
