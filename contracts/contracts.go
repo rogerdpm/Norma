@@ -208,6 +208,7 @@ type SFRuntimeConfig struct {
 	SessionToken     string              `json:"session_token"`
 	StatelessHistory bool                `json:"stateless_history,omitempty"`
 	A2UI             *SFA2UICapabilities `json:"a2ui,omitempty"`
+	Git              *SFGitConfig        `json:"git,omitempty"`
 }
 
 // Validate checks required SFRuntimeConfig fields without ever returning SessionToken in errors.
@@ -228,6 +229,11 @@ func (c *SFRuntimeConfig) Validate() error {
 	u, err := url.Parse(rawURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return errors.New("sf_runtime.gateway_base_url must be a valid http(s) URL")
+	}
+	if c.Git != nil {
+		if err := c.Git.Validate(); err != nil {
+			return err
+		}
 	}
 	return nil
 }

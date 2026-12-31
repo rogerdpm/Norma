@@ -4,6 +4,7 @@
 package observability
 
 import (
+	"encoding/base64"
 	"regexp"
 	"strings"
 	"unicode"
@@ -31,8 +32,17 @@ var sensitiveComponents = [][]string{
 var sensitiveValuePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)^\s*(?:bearer|basic)\s+\S+`),
 	regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`),
+	regexp.MustCompile(`\b(?:ghs_|ghp_|ghu_|ghr_|github_pat_)[A-Za-z0-9_]+\b`),
 	regexp.MustCompile(`(?i)(?:^|[\s,{;])(?:authorization|x[_-]?agent[_-]?token|session[_-]?token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|secret|password|credential|cookie)\s*[=:]`),
 }
+
+var (
+	inlineAuthHeaderRe = regexp.MustCompile(`(?im)(authorization\s*:\s*)(?:bearer|basic)\s+\S+`)
+	inlineSchemeTokRe  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._+/=-]{8,}`)
+	inlineGitHubTokRe  = regexp.MustCompile(`\b(?:ghs_|ghp_|ghu_|ghr_|github_pat_)[A-Za-z0-9_]+\b`)
+	inlineAWSTokRe     = regexp.MustCompile(`\b(?:AKIA|ASIA)[A-Z0-9]{16}\b`)
+	inlineBasicURLRe   = regexp.MustCompile(`(https?://)([^/\s:@]+):([^/\s@]+)@`)
+)
 
 // Redact recursively walks maps, slices, and strings, replacing sensitive keys
 // and secret-like values with "[REDACTED]".
@@ -87,6 +97,51 @@ func RedactString(s string) string {
 		}
 	}
 	return s
+}
+
+// RedactOutput scrubs exact secret values, their Basic-auth base64 encodings
+// ("x-access-token:<secret>" and bare "<secret>"), Authorization headers,
+// URL userinfo, AWS access keys, and GitHub credential tokens (ghs_, ghp_,
+// ghu_, ghr_, github_pat_) in-place while preserving surrounding diagnostic text.
+func RedactOutput(text string, secrets ...string) string {
+	if text == "" {
+		return ""
+	}
+	out := text
+	for _, sec := range secrets {
+		if sec == "" {
+			continue
+		}
+		out = strings.ReplaceAll(out, sec, redactedValue)
+		basicB64 := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + sec))
+		out = strings.ReplaceAll(out, basicB64, redactedValue)
+		rawB64 := base64.StdEncoding.EncodeToString([]byte(sec))
+		out = strings.ReplaceAll(out, rawB64, redactedValue)
+	}
+	out = inlineAuthHeaderRe.ReplaceAllString(out, "${1}"+redactedValue)
+	out = inlineSchemeTokRe.ReplaceAllString(out, "${1} "+redactedValue)
+	out = inlineGitHubTokRe.ReplaceAllString(out, redactedValue)
+	out = inlineAWSTokRe.ReplaceAllString(out, redactedValue)
+	out = inlineBasicURLRe.ReplaceAllString(out, "${1}"+redactedValue+"@")
+	return out
+}
+
+// TruncateRedacted applies RedactOutput and caps the resulting string at maxBytes
+// UTF-8-safely (e.g. 2048 bytes for git stderr in events).
+func TruncateRedacted(text string, maxBytes int, secrets ...string) string {
+	redacted := RedactOutput(text, secrets...)
+	if maxBytes <= 0 || len(redacted) <= maxBytes {
+		return redacted
+	}
+	const suffix = "...[truncated]"
+	if maxBytes <= len(suffix) {
+		return redacted[:maxBytes]
+	}
+	cut := maxBytes - len(suffix)
+	for cut > 0 && (redacted[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return redacted[:cut] + suffix
 }
 
 // IsSensitiveKey reports whether key matches any sensitive token tuple after

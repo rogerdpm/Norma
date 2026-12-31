@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/norma/agui"
+	"github.com/Autumn-27/norma/gitops"
 	"github.com/Autumn-27/norma/mcp"
 	"github.com/Autumn-27/norma/runtime"
 	"github.com/Autumn-27/norma/server"
@@ -42,6 +43,9 @@ func main() {
 	sub := os.Args[1]
 	args := os.Args[2:]
 	switch sub {
+	case "git-credential-helper":
+		// Hidden subcommand invoked by git via -c credential.helper=<norma> git-credential-helper.
+		os.Exit(gitops.RunCredentialHelper(args, os.Stdin, os.Stdout))
 	case "serve":
 		os.Exit(runServe(args))
 	case "ping":
@@ -77,6 +81,7 @@ Usage:
 }
 
 func runServe(args []string) int {
+	_ = runtime.HardenProcessDumpable()
 	cfg := runtime.ConfigFromEnv()
 	fs := flag.NewFlagSet("serve", flag.ExitOnError)
 	host := fs.String("host", "0.0.0.0", "bind host")

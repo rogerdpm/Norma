@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath \
     -o /out/norma ./cmd/norma
 
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates \
+RUN apk add --no-cache ca-certificates git \
     && mkdir -p /workspace/workspaces \
     && chown -R 10001:10001 /workspace
 

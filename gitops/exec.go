@@ -1,0 +1,272 @@
+package gitops
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+const sigkillGrace = 2 * time.Second
+
+// trustedGitConfigFlags returns the security overrides prepended to every
+// harness git command (§5).
+func trustedGitConfigFlags() []string {
+	return []string{
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "protocol.file.allow=never",
+		"-c", "protocol.ext.allow=never",
+		"-c", "http.followRedirects=false",
+		"-c", "submodule.recurse=false",
+		"-c", "commit.gpgsign=false",
+		"-c", "tag.gpgsign=false",
+	}
+}
+
+type gitExecSpec struct {
+	Dir              string
+	HomeDir          string
+	Args             []string
+	Timeout          time.Duration
+	Network          bool
+	CloneURL         string
+	SessionToken     string
+	CredentialHelper string
+	KillCh           <-chan error // optional external abort (e.g. disk size limit)
+}
+
+type gitExecResult struct {
+	Stdout   string
+	Stderr   string
+	ExitCode int
+	TimedOut bool
+	KilledBy error
+}
+
+// CheckGitInstalled verifies that the git binary is on PATH.
+func CheckGitInstalled() error {
+	if _, err := exec.LookPath("git"); err != nil {
+		return errors.New("git is not installed in the harness")
+	}
+	return nil
+}
+
+// ResolveCredentialHelper returns the credential helper command string passed
+// to git's `-c credential.helper=<val>`.
+func ResolveCredentialHelper(override string) (string, error) {
+	if s := strings.TrimSpace(override); s != "" {
+		return s, nil
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return "", fmt.Errorf("gitops: resolve norma executable: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	// Quote via sh-safe `!` invocation only if the path has whitespace; otherwise
+	// git runs `<abs-path> git-credential-helper get` cleanly.
+	if strings.ContainsAny(exe, " \t'\"") {
+		return "!'" + strings.ReplaceAll(exe, "'", `'\''`) + "' git-credential-helper", nil
+	}
+	return exe + " git-credential-helper", nil
+}
+
+// runGit executes git without a shell using a strict allowlisted environment
+// and process-group SIGTERM->SIGKILL cleanup.
+func runGit(ctx context.Context, spec gitExecSpec) (gitExecResult, error) {
+	timeout := spec.Timeout
+	if timeout <= 0 {
+		timeout = 60 * time.Second
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	fullArgs := append(trustedGitConfigFlags(), spec.Args...)
+
+	env := allowlistedGitEnv(spec.HomeDir)
+	var tokenFile *os.File
+
+	if spec.Network {
+		u, err := url.Parse(spec.CloneURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return gitExecResult{}, errors.New("gitops: invalid clone_url for network operation")
+		}
+		helperCmd, err := ResolveCredentialHelper(spec.CredentialHelper)
+		if err != nil {
+			return gitExecResult{}, err
+		}
+		tf, err := CreateTokenFile(spec.SessionToken)
+		if err != nil {
+			return gitExecResult{}, fmt.Errorf("gitops: create token descriptor: %w", err)
+		}
+		tokenFile = tf
+		defer func() { _ = tokenFile.Close() }()
+
+		credArgs := []string{
+			"-c", "credential.helper=",
+			"-c", "credential.helper=" + helperCmd,
+			"-c", "credential.useHttpPath=true",
+		}
+		// Prepend credential flags right after trusted config flags, before git subcommand.
+		fullArgs = append(append(trustedGitConfigFlags(), credArgs...), spec.Args...)
+
+		env = append(env,
+			envTokenFD+"=3",
+			envExpectedProtocol+"="+u.Scheme,
+			envExpectedHost+"="+u.Host,
+			envExpectedPath+"="+normalizeCredPath(u.Path),
+		)
+	}
+
+	// #nosec G204 -- runGit executes the fixed "git" binary with explicit argv array (no shell).
+	cmd := exec.Command("git", fullArgs...)
+	if spec.Dir != "" {
+		cmd.Dir = spec.Dir
+	}
+	cmd.Env = env
+	setProcessGroup(cmd)
+	if tokenFile != nil {
+		cmd.ExtraFiles = []*os.File{tokenFile}
+	}
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		return gitExecResult{}, err
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	select {
+	case err := <-done:
+		return buildExecResult(stdout.String(), stderr.String(), err, false, nil), nil
+	case killReason := <-spec.KillCh:
+		err := terminateProcessGroup(cmd, done, sigkillGrace)
+		return buildExecResult(stdout.String(), stderr.String(), err, false, killReason), nil
+	case <-cctx.Done():
+		err := terminateProcessGroup(cmd, done, sigkillGrace)
+		timedOut := errors.Is(cctx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		return buildExecResult(stdout.String(), stderr.String(), err, timedOut, cctx.Err()), nil
+	}
+}
+
+func buildExecResult(stdout, stderr string, waitErr error, timedOut bool, killedBy error) gitExecResult {
+	res := gitExecResult{
+		Stdout:   stdout,
+		Stderr:   stderr,
+		TimedOut: timedOut,
+		KilledBy: killedBy,
+	}
+	if waitErr == nil {
+		res.ExitCode = 0
+		return res
+	}
+	var ee *exec.ExitError
+	if errors.As(waitErr, &ee) {
+		res.ExitCode = ee.ExitCode()
+		return res
+	}
+	res.ExitCode = -1
+	return res
+}
+
+func allowlistedGitEnv(homeDir string) []string {
+	pathVal := os.Getenv("PATH")
+	if pathVal == "" && runtime.GOOS != "windows" {
+		pathVal = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+	}
+	return []string{
+		"PATH=" + pathVal,
+		"HOME=" + homeDir,
+		"LANG=C.UTF-8",
+		"GIT_TERMINAL_PROMPT=0",
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL=/dev/null",
+		"GIT_LFS_SKIP_SMUDGE=1",
+	}
+}
+
+// ValidateBranchWithGit runs `git check-ref-format --branch` with the allowlisted env.
+func ValidateBranchWithGit(ctx context.Context, homeDir, branch string) error {
+	if strings.HasPrefix(branch, "-") || strings.TrimSpace(branch) == "" {
+		return fmt.Errorf("invalid branch name %q", branch)
+	}
+	res, err := runGit(ctx, gitExecSpec{
+		HomeDir: homeDir,
+		Args:    []string{"check-ref-format", "--branch", branch},
+		Timeout: 5 * time.Second,
+	})
+	if err != nil {
+		return err
+	}
+	if res.ExitCode != 0 {
+		return fmt.Errorf("invalid git branch name %q", branch)
+	}
+	return nil
+}
+
+// dirSizeBytes measures the total size of regular files under dir without following symlinks.
+func dirSizeBytes(dir string) int64 {
+	var total int64
+	_ = filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil || d == nil {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if !d.IsDir() {
+			if info, ierr := d.Info(); ierr == nil {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	return total
+}
+
+// verifyRealCheckoutDir confirms checkoutDir and checkoutDir/.git are real
+// directories inside runDir and not symlinks (§5).
+func verifyRealCheckoutDir(runDir, checkoutDir string) error {
+	absRun, err := filepath.EvalSymlinks(runDir)
+	if err != nil {
+		return fmt.Errorf("verify run directory: %w", err)
+	}
+	info, err := os.Lstat(checkoutDir)
+	if err != nil {
+		return fmt.Errorf("checkout directory missing: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return errors.New("checkout directory must be a real directory, not a symlink")
+	}
+	resolved, err := filepath.EvalSymlinks(checkoutDir)
+	if err != nil {
+		return fmt.Errorf("resolve checkout directory: %w", err)
+	}
+	rel, err := filepath.Rel(absRun, resolved)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return errors.New("checkout directory escapes run directory")
+	}
+	dotGit := filepath.Join(resolved, ".git")
+	ginfo, err := os.Lstat(dotGit)
+	if err != nil {
+		return fmt.Errorf(".git directory missing: %w", err)
+	}
+	if ginfo.Mode()&os.ModeSymlink != 0 || !ginfo.IsDir() {
+		return errors.New(".git must be a real directory, not a symlink")
+	}
+	return nil
+}

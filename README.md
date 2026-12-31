@@ -28,6 +28,7 @@ Module path: `github.com/Autumn-27/norma` · Go 1.23+ (uses `iter`).
 | `contracts` | Provider-neutral harness contracts (`RunRequest`, `RunResponse`, `RunStatus`, `ErrorEnvelope`, `HarnessEvent`, `SFRuntimeConfig`, `SandboxSpec`/`Handle`, `AgentHarness`). |
 | `observability` | Recursive secret redaction (`Redact`), strict 8-field `NormalizedTraceFields` allowlist, bounded-cardinality `Metrics`, and safe operation/LLM span helpers. |
 | `sandbox` | `WorkspaceManager` (`<root>/<tenant>/<session>/<run>` with `os.OpenRoot` symlink confinement), modular `SandboxBackend` (`local_path` + hardened `docker_sandbox`), and 7 workspace-confined file tools. |
+| `gitops` | Per-run Git repository checkout, FD-3 `memfd` credential helper (`norma git-credential-helper`), read-only/workflow guards, and 7 Norma git tools (`git_status`, `git_diff`, `git_log`, `git_fetch`, `git_branch`, `git_commit`, `git_push`). |
 | `a2ui` | A2UI v1.0 over AG-UI validator, 9-component basic catalog allowlist, `SurfaceCollector` (duplicate `createSurface` & limit hardening), `ask_user_question`/`render_a2ui` Norma tools, and `a2uiAction` intake. |
 | `agui` | AG-UI v1.0 over SSE transport (`POST /invocations`, `POST /api/ag-ui`, `GET /ping` `Healthy`/`HealthyBusy`), stateful/stateless `Hub`, and async HITL approval interrupt/resume with TTL expiry and LRU eviction. |
 | `runtime` | `HARNESS_*`/`SF_*` configuration, `IdentityProvider` (service-token + fail-closed 503 + test-identity), `OwnershipStore`, async `RunManager`, Software Factory `TopologyHeartbeat`, and `NormaHarness`. |
@@ -53,7 +54,7 @@ go run ./cmd/norma resume --thread-id demo --interrupt-id <ID>
 go run ./cmd/norma run --wait --message "Summarize the workspace"
 ```
 
-See [docs/gap-analysis.md](docs/gap-analysis.md) for the full feature-parity matrix and [SECURITY.md](SECURITY.md) for security controls.
+See [docs/gap-analysis.md](docs/gap-analysis.md) for the full feature-parity matrix, [docs/git-repositories.md](docs/git-repositories.md) for per-run Git repository support, and [SECURITY.md](SECURITY.md) for security controls.
 
 ## Quick start
 

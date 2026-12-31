@@ -35,15 +35,52 @@ func allowRO(context.Context, json.RawMessage, permission.Context) permission.De
 	return permission.Allowed()
 }
 
+// FileWritePolicy restricts which paths write_file and edit_file may modify
+// inside the confined workspace. Reading remains allowed.
+type FileWritePolicy struct {
+	// BlockDotGit prevents modifying any path with a ".git" segment (§5).
+	BlockDotGit bool
+	// ReadOnlyDirs names top-level directories (e.g. read-only git checkouts)
+	// that cannot be modified (§4.5).
+	ReadOnlyDirs []string
+}
+
+func (p FileWritePolicy) checkWrite(cleanRel string) error {
+	parts := strings.Split(cleanRel, "/")
+	if p.BlockDotGit {
+		for _, seg := range parts {
+			if strings.EqualFold(seg, ".git") {
+				return fmt.Errorf("writing to .git internals (%q) is not allowed", cleanRel)
+			}
+		}
+	}
+	if len(parts) > 0 && len(p.ReadOnlyDirs) > 0 {
+		top := parts[0]
+		for _, ro := range p.ReadOnlyDirs {
+			roClean := strings.Trim(strings.TrimSpace(ro), "/")
+			if roClean != "" && strings.EqualFold(top, roClean) {
+				return fmt.Errorf("repository directory %q is read-only; modifying files in it is not allowed", roClean)
+			}
+		}
+	}
+	return nil
+}
+
 // ConfinedTools builds the 7 workspace-confined Norma CoreTools matching
 // agent_harnesses' WorkdirTools: ls, read_file, write_file, edit_file, glob,
 // grep, and write_todos. Every file operation is jailed inside workDir.
 func ConfinedTools(workDir string) []tool.CoreTool {
+	return ConfinedToolsWithPolicy(workDir, FileWritePolicy{})
+}
+
+// ConfinedToolsWithPolicy builds the 7 workspace-confined tools with additional
+// write restrictions (e.g., blocking .git internals and read-only repositories).
+func ConfinedToolsWithPolicy(workDir string, policy FileWritePolicy) []tool.CoreTool {
 	return []tool.CoreTool{
 		newConfinedLS(workDir),
 		newConfinedReadFile(workDir),
-		newConfinedWriteFile(workDir),
-		newConfinedEditFile(workDir),
+		newConfinedWriteFile(workDir, policy),
+		newConfinedEditFile(workDir, policy),
 		newConfinedGlob(workDir),
 		newConfinedGrep(workDir),
 		newWriteTodos(),
@@ -113,7 +150,7 @@ func newConfinedReadFile(workDir string) tool.CoreTool {
 	})
 }
 
-func newConfinedWriteFile(workDir string) tool.CoreTool {
+func newConfinedWriteFile(workDir string, policy FileWritePolicy) tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name:        "write_file",
 		Description: "Create or overwrite a UTF-8 text file inside the confined workspace.",
@@ -137,6 +174,9 @@ func newConfinedWriteFile(workDir string) tool.CoreTool {
 			if err != nil {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
+			if err := policy.checkWrite(clean); err != nil {
+				return tool.Errorf("Error: " + err.Error()), nil
+			}
 			if err := WriteConfinedFile(workDir, clean, []byte(args.Content)); err != nil {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
@@ -145,7 +185,7 @@ func newConfinedWriteFile(workDir string) tool.CoreTool {
 	})
 }
 
-func newConfinedEditFile(workDir string) tool.CoreTool {
+func newConfinedEditFile(workDir string, policy FileWritePolicy) tool.CoreTool {
 	return tool.Build(tool.Spec{
 		Name:        "edit_file",
 		Description: "Replace a single exact occurrence of old with new inside a confined workspace file.",
@@ -169,6 +209,9 @@ func newConfinedEditFile(workDir string) tool.CoreTool {
 			}
 			clean, err := CleanRelativePath(args.Path, false)
 			if err != nil {
+				return tool.Errorf("Error: " + err.Error()), nil
+			}
+			if err := policy.checkWrite(clean); err != nil {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
 			data, err := ReadConfinedFile(workDir, clean, MaxFileBytes)

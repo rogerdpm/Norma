@@ -219,6 +219,19 @@ func ParseSFRuntime(forwardedProps map[string]any) (*contracts.SFRuntimeConfig, 
 			}
 		}
 	}
+	if gitRaw, ok := cp["git"]; ok && gitRaw != nil {
+		gitObj, isObj := gitRaw.(map[string]any)
+		if !isObj {
+			return nil, ValidationFailedError("sf_runtime.git must be an object.")
+		}
+		reposRaw, hasRepos := gitObj["repositories"]
+		if !hasRepos || reposRaw == nil {
+			return nil, ValidationFailedError("sf_runtime.git.repositories is required.")
+		}
+		if _, isArr := reposRaw.([]any); !isArr {
+			return nil, ValidationFailedError("sf_runtime.git.repositories must be an array.")
+		}
+	}
 	b, err := json.Marshal(cp)
 	if err != nil {
 		return nil, ValidationFailedError("Invalid sf_runtime configuration.")

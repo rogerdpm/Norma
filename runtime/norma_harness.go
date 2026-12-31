@@ -14,9 +14,11 @@ import (
 	"github.com/Autumn-27/norma/a2ui"
 	"github.com/Autumn-27/norma/agentcore"
 	"github.com/Autumn-27/norma/contracts"
+	"github.com/Autumn-27/norma/gitops"
 	"github.com/Autumn-27/norma/harness"
 	"github.com/Autumn-27/norma/llm"
 	"github.com/Autumn-27/norma/mcp"
+	"github.com/Autumn-27/norma/observability"
 	"github.com/Autumn-27/norma/permission"
 	"github.com/Autumn-27/norma/sandbox"
 	"github.com/Autumn-27/norma/tool"
@@ -159,12 +161,47 @@ func (h *NormaHarness) Cancel(runID string) error {
 }
 
 func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task contracts.HarnessTask, onApproval contracts.ApprovalFunc, evCh chan<- contracts.HarnessEvent) {
+	sessionToken := ""
+	if task.SFRuntime != nil {
+		sessionToken = task.SFRuntime.SessionToken
+	}
+
+	// Step 1: Check out workspace Git repositories before assembling tools or calling the model (§4.3 & §9).
+	var gitMgr *gitops.RunManager
+	if task.SFRuntime != nil && task.SFRuntime.Git.HasRepositories() {
+		mgr, err := gitops.CheckoutAll(ctx, task.WorkingDir, task.SFRuntime.Git, sessionToken, h.cfg.GitOptions(), func(ev contracts.HarnessEvent) {
+			evCh <- ev
+		})
+		if err != nil {
+			cat := "git_checkout_failed"
+			msg := observability.TruncateRedacted(err.Error(), 2048, sessionToken)
+			if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+				cat = "cancelled"
+				msg = "Run cancelled during git checkout."
+			}
+			evCh <- contracts.HarnessEvent{Kind: contracts.EventError, ErrorMsg: msg, Category: cat}
+			return
+		}
+		gitMgr = mgr
+		defer gitMgr.Cleanup()
+	}
+
 	// Assemble tools: workspace-confined file tools by default (or native Norma tools if opted in).
 	var tools []tool.CoreTool
 	if h.cfg.EnableNativeBashTools {
 		tools = append(tools, tool.DefaultTools()...)
 	} else if task.WorkingDir != "" {
-		tools = append(tools, sandbox.ConfinedTools(task.WorkingDir)...)
+		if gitMgr != nil {
+			tools = append(tools, sandbox.ConfinedToolsWithPolicy(task.WorkingDir, sandbox.FileWritePolicy{
+				BlockDotGit:  true,
+				ReadOnlyDirs: gitMgr.ReadOnlyDirs(),
+			})...)
+		} else {
+			tools = append(tools, sandbox.ConfinedTools(task.WorkingDir)...)
+		}
+	}
+	if gitMgr != nil {
+		tools = append(tools, gitops.Tools(gitMgr)...)
 	}
 	if h.mcpManager != nil {
 		tools = append(tools, h.mcpManager.CoreTools()...)
@@ -198,6 +235,9 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 	}
 	if a2uiEnabled {
 		systemSegs = append(systemSegs, a2ui.SystemPromptAddition)
+	}
+	if gitMgr != nil {
+		systemSegs = append(systemSegs, gitops.SystemPromptSection(gitMgr.Repos()))
 	}
 
 	// Merge approval-gated tool set.
@@ -319,8 +359,12 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 		}
 		switch ev.Kind {
 		case harness.KindText:
-			finalText.WriteString(ev.Text)
-			evCh <- contracts.HarnessEvent{Kind: contracts.EventTextDelta, TextDelta: ev.Text}
+			delta := ev.Text
+			if sessionToken != "" {
+				delta = observability.RedactOutput(delta, sessionToken)
+			}
+			finalText.WriteString(delta)
+			evCh <- contracts.HarnessEvent{Kind: contracts.EventTextDelta, TextDelta: delta}
 		case harness.KindToolUse:
 			if ev.ToolUse != nil {
 				var args map[string]any
@@ -338,15 +382,24 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 				for _, b := range ev.ToolResult.Content {
 					sum.WriteString(b.Text)
 				}
+				summary := sum.String()
+				if sessionToken != "" {
+					summary = observability.RedactOutput(summary, sessionToken)
+				}
 				evCh <- contracts.HarnessEvent{
 					Kind:       contracts.EventToolEnd,
 					ToolCallID: ev.ToolResult.ToolUseID,
-					Summary:    sum.String(),
+					Summary:    summary,
 				}
 			}
 		case harness.KindResult:
 			term = ev.Terminal
 		}
+	}
+
+	// Clean up repository checkouts and private temp directories before emitting terminal event (§4.8).
+	if gitMgr != nil {
+		gitMgr.Cleanup()
 	}
 
 	policyDeniedMu.Lock()
@@ -355,17 +408,17 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 	policyDeniedMu.Unlock()
 
 	if denied {
-		evCh <- contracts.HarnessEvent{Kind: contracts.EventError, ErrorMsg: reason, Category: "policy"}
+		evCh <- contracts.HarnessEvent{Kind: contracts.EventError, ErrorMsg: observability.RedactOutput(reason, sessionToken), Category: "policy"}
 		return
 	}
 	if streamErr != nil {
 		cat := classifyError(ctx, streamErr)
-		evCh <- contracts.HarnessEvent{Kind: contracts.EventError, ErrorMsg: streamErr.Error(), Category: cat}
+		evCh <- contracts.HarnessEvent{Kind: contracts.EventError, ErrorMsg: observability.RedactOutput(streamErr.Error(), sessionToken), Category: cat}
 		return
 	}
 	if term != nil && term.Err != nil {
 		cat := classifyTerminal(ctx, term)
-		evCh <- contracts.HarnessEvent{Kind: contracts.EventError, ErrorMsg: term.Err.Error(), Category: cat}
+		evCh <- contracts.HarnessEvent{Kind: contracts.EventError, ErrorMsg: observability.RedactOutput(term.Err.Error(), sessionToken), Category: cat}
 		return
 	}
 	if term != nil && term.Reason == harness.ReasonMaxTurns {
@@ -395,7 +448,7 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 
 	outText := finalText.String()
 	if outText == "" && term != nil {
-		outText = term.Text
+		outText = observability.RedactOutput(term.Text, sessionToken)
 	}
 	evCh <- contracts.HarnessEvent{
 		Kind: contracts.EventCompleted,
