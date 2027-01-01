@@ -528,6 +528,38 @@ func isMissingRemoteBranch(stderr string) bool {
 		strings.Contains(low, "could not find remote branch")
 }
 
+func containsHTTPStatus(low, code string) bool {
+	// Match Git's status phrases only. Bare digits also appear in temp paths,
+	// ports, and clone URLs, and must not be treated as HTTP status codes.
+	for _, needle := range []string{
+		"returned error: " + code,
+		"error: " + code,
+		"http status " + code,
+		"status code " + code,
+	} {
+		if strings.Contains(low, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAuthCheckoutFailure(low string) bool {
+	return containsHTTPStatus(low, "401") || containsHTTPStatus(low, "403") ||
+		strings.Contains(low, "authentication failed") ||
+		strings.Contains(low, "terminal prompts disabled") ||
+		strings.Contains(low, "forbidden") ||
+		strings.Contains(low, "remote: unauthorized")
+}
+
+func isRepoNotFoundFailure(low string) bool {
+	if containsHTTPStatus(low, "404") || strings.Contains(low, "repository not found") ||
+		strings.Contains(low, "remote: not found") {
+		return true
+	}
+	return strings.Contains(low, "repository '") && strings.Contains(low, "not found")
+}
+
 func shouldRetryClone(res gitExecResult, err error) bool {
 	if res.TimedOut || res.KilledBy != nil {
 		return false
@@ -537,12 +569,15 @@ func shouldRetryClone(res gitExecResult, err error) bool {
 		low += " " + strings.ToLower(err.Error())
 	}
 	// Never retry 401, 403, or 404.
-	if strings.Contains(low, "401") || strings.Contains(low, "403") || strings.Contains(low, "404") ||
-		strings.Contains(low, "authentication failed") || strings.Contains(low, "repository not found") {
+	if isAuthCheckoutFailure(low) || isRepoNotFoundFailure(low) {
 		return false
 	}
+	for _, code := range []string{"502", "503", "504"} {
+		if containsHTTPStatus(low, code) {
+			return true
+		}
+	}
 	for _, transient := range []string{
-		"502", "503", "504",
 		"connection refused", "connection reset", "failed to connect",
 		"could not connect", "unexpected eof", "broken pipe",
 	} {
@@ -599,13 +634,11 @@ func (m *RunManager) formatCheckoutError(spec contracts.SFGitRepository, ref str
 	}
 	var reason string
 	switch {
-	case strings.Contains(low, "401") || strings.Contains(low, "403") ||
-		strings.Contains(low, "authentication failed") || strings.Contains(low, "terminal prompts disabled") ||
-		strings.Contains(low, "forbidden"):
+	case isAuthCheckoutFailure(low):
 		reason = "auth failed"
 	case isMissingRemoteBranch(res.Stderr) || (strings.Contains(low, "remote branch") && strings.Contains(low, "not found")):
 		reason = "ref not found"
-	case strings.Contains(low, "404") || strings.Contains(low, "repository not found"):
+	case isRepoNotFoundFailure(low):
 		reason = "repository not found"
 	default:
 		reason = "network or proxy error"
