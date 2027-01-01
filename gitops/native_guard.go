@@ -92,6 +92,7 @@ func (m *RunManager) EnableNativeToolGuard() error {
 		if r.GitDir != "" {
 			readOnlyPaths = append(readOnlyPaths, r.GitDir)
 		}
+		readOnlyPaths = append(readOnlyPaths, filepath.Join(r.Dir, ".git"))
 		if r.Spec.Access == "read" {
 			readOnlyPaths = append(readOnlyPaths, r.Dir)
 		}
@@ -211,7 +212,8 @@ func relocateGitDir(r *CheckedOutRepo, gitDirsRoot string) error {
 		return fmt.Errorf(".git is not a directory")
 	}
 	gitfile := "gitdir: " + dst + "\n"
-	if err := os.WriteFile(filepath.Join(r.Dir, ".git"), []byte(gitfile), 0o600); err != nil {
+	gitfilePath := filepath.Join(r.Dir, ".git")
+	if err := os.WriteFile(gitfilePath, []byte(gitfile), 0o400); err != nil {
 		return err
 	}
 	r.GitDir = dst
@@ -224,33 +226,79 @@ func writeGitWrapper(path, realGit string, m *RunManager) error {
 	b.WriteString("set -e\n")
 	fmt.Fprintf(&b, "REAL_GIT=%s\n", shellQuote(realGit))
 	b.WriteString("cmd=\"\"\n")
+	b.WriteString("cwd=\".\"\n")
 	b.WriteString("dir=\".\"\n")
-	b.WriteString("prev=\"\"\n")
+	b.WriteString("gitdir=\"\"\n")
+	b.WriteString("worktree=\"\"\n")
+	b.WriteString("skip=\"\"\n")
+	b.WriteString("resolve_against() {\n")
+	b.WriteString("  base=\"$1\"\n")
+	b.WriteString("  path=\"$2\"\n")
+	b.WriteString("  case \"$path\" in\n")
+	b.WriteString("    /*) printf '%s' \"$path\" ;;\n")
+	b.WriteString("    *) printf '%s/%s' \"$base\" \"$path\" ;;\n")
+	b.WriteString("  esac\n")
+	b.WriteString("}\n")
 	b.WriteString("for arg in \"$@\"; do\n")
-	b.WriteString("  if [ \"$prev\" = \"-C\" ]; then dir=\"$arg\"; prev=\"\"; continue; fi\n")
-	b.WriteString("  if [ \"$arg\" = \"-C\" ]; then prev=\"-C\"; continue; fi\n")
-	b.WriteString("  case \"$arg\" in -*) continue ;; esac\n")
+	b.WriteString("  if [ -n \"$skip\" ]; then\n")
+	b.WriteString("    case \"$skip\" in\n")
+	b.WriteString("      C) cwd=$(resolve_against \"$cwd\" \"$arg\"); dir=\"$cwd\" ;;\n")
+	b.WriteString("      gitdir) gitdir=$(resolve_against \"$cwd\" \"$arg\") ;;\n")
+	b.WriteString("      worktree) worktree=$(resolve_against \"$cwd\" \"$arg\") ;;\n")
+	b.WriteString("    esac\n")
+	b.WriteString("    skip=\"\"\n")
+	b.WriteString("    continue\n")
+	b.WriteString("  fi\n")
+	b.WriteString("  case \"$arg\" in\n")
+	b.WriteString("    -C) skip=C; continue ;;\n")
+	b.WriteString("    -C?*) cwd=$(resolve_against \"$cwd\" \"${arg#-C}\"); dir=\"$cwd\"; continue ;;\n")
+	b.WriteString("    -c|--config-env|--namespace|--super-prefix|--exec-path) skip=opt; continue ;;\n")
+	b.WriteString("    --git-dir) skip=gitdir; continue ;;\n")
+	b.WriteString("    --work-tree) skip=worktree; continue ;;\n")
+	b.WriteString("    --git-dir=*) gitdir=$(resolve_against \"$cwd\" \"${arg#--git-dir=}\"); continue ;;\n")
+	b.WriteString("    --work-tree=*) worktree=$(resolve_against \"$cwd\" \"${arg#--work-tree=}\"); continue ;;\n")
+	b.WriteString("    -c*|--config-env=*|--namespace=*|--super-prefix=*|--exec-path=*) continue ;;\n")
+	b.WriteString("    --) continue ;;\n")
+	b.WriteString("    -*) continue ;;\n")
+	b.WriteString("  esac\n")
 	b.WriteString("  if [ -z \"$cmd\" ]; then cmd=\"$arg\"; fi\n")
 	b.WriteString("done\n")
+	b.WriteString("if [ -n \"$worktree\" ]; then dir=\"$worktree\"; else dir=\"$cwd\"; fi\n")
 	b.WriteString("case \"$cmd\" in\n")
 	b.WriteString("  commit|push|add|reset|checkout|switch|branch|rebase|merge|cherry-pick|revert|stash|am|tag|config|update-ref|symbolic-ref|gc|prune)\n")
 	b.WriteString("    ;;\n")
 	b.WriteString("  *) exec \"$REAL_GIT\" \"$@\" ;;\n")
 	b.WriteString("esac\n")
 	b.WriteString("absdir=$(CDPATH= cd -- \"$dir\" 2>/dev/null && pwd -P || printf '%s' \"$dir\")\n")
+	b.WriteString("absgit=\"\"\n")
+	b.WriteString("if [ -n \"$gitdir\" ]; then absgit=$(CDPATH= cd -- \"$gitdir\" 2>/dev/null && pwd -P || printf '%s' \"$gitdir\"); fi\n")
 	for _, r := range m.repos {
-		if r == nil || r.Spec.Access != "read" {
+		if r == nil {
 			continue
 		}
-		abs, err := filepath.Abs(r.Dir)
-		if err != nil {
-			abs = r.Dir
+		msg := ReadOnlyRejectMessage(r.Spec.FullName)
+		if r.Spec.Access == "read" {
+			abs, err := filepath.Abs(r.Dir)
+			if err != nil {
+				abs = r.Dir
+			}
+			fmt.Fprintf(&b, "case \"$absdir\" in %s|%s/*)\n", shellQuote(abs), shellQuote(abs))
+			fmt.Fprintf(&b, "  printf '%%s\\n' %s >&2\n", shellQuote(msg))
+			b.WriteString("  exit 1\n")
+			b.WriteString("  ;;\n")
+			b.WriteString("esac\n")
 		}
-		fmt.Fprintf(&b, "case \"$absdir\" in %q|%q/*)\n", abs, abs)
-		fmt.Fprintf(&b, "  printf '%%s\\n' %q >&2\n", ReadOnlyRejectMessage(r.Spec.FullName))
-		b.WriteString("  exit 1\n")
-		b.WriteString("  ;;\n")
-		b.WriteString("esac\n")
+		if r.GitDir != "" {
+			gitAbs, err := filepath.Abs(r.GitDir)
+			if err != nil {
+				gitAbs = r.GitDir
+			}
+			fmt.Fprintf(&b, "if [ -n \"$absgit\" ]; then case \"$absgit\" in %s|%s/*)\n", shellQuote(gitAbs), shellQuote(gitAbs))
+			fmt.Fprintf(&b, "  printf '%%s\\n' %s >&2\n", shellQuote(msg))
+			b.WriteString("  exit 1\n")
+			b.WriteString("  ;;\n")
+			b.WriteString("esac; fi\n")
+		}
 	}
 	b.WriteString("exec \"$REAL_GIT\" \"$@\"\n")
 	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
