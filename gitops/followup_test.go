@@ -148,6 +148,7 @@ func TestReadOnlyHookRemovedAndEnforcementDocumented(t *testing.T) {
 		"FileWritePolicy",
 		"disabled://read-only",
 		"proxy",
+		"native Bash is refused",
 	} {
 		if !strings.Contains(text, want) {
 			t.Errorf("docs should describe enforcement location %q", want)
@@ -197,6 +198,13 @@ func TestNativeToolsHonorReadOnlyAndDotGitGuards(t *testing.T) {
 	if err := mgr.EnableNativeToolGuard(); err != nil {
 		t.Fatalf("EnableNativeToolGuard: %v", err)
 	}
+	gitfileInfo, err := os.Stat(filepath.Join(runDir, "api", ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gitfileInfo.Mode().Perm() != 0o400 {
+		t.Fatalf("checkout gitfile mode = %o, want 0400", gitfileInfo.Mode().Perm())
+	}
 
 	reg := tool.NewRegistry(append(
 		sandbox.NativeToolsForGitRun(runDir, sandbox.FileWritePolicy{
@@ -237,10 +245,19 @@ func TestNativeToolsHonorReadOnlyAndDotGitGuards(t *testing.T) {
 		t.Fatalf("native Write into write checkout should succeed: %v", r)
 	}
 
-	if r := call("Bash", map[string]any{"command": "git -C docs status --short && git -C api status --short"}); r.IsError {
-		t.Fatalf("native Bash git status should succeed: %+v", r)
-	}
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS != "linux" {
+		refused := call("Bash", map[string]any{"command": "printf hack > docs/GUIDE.md"})
+		if !refused.IsError {
+			t.Fatal("native Bash must be refused when the filesystem guard cannot enforce")
+		}
+		got, err := os.ReadFile(filepath.Join(runDir, "docs", "GUIDE.md"))
+		if err != nil || string(got) != "read only docs\n" {
+			t.Fatalf("read-only file mutated: %q err=%v", got, err)
+		}
+	} else {
+		if r := call("Bash", map[string]any{"command": "git -C docs status --short && git -C api status --short"}); r.IsError {
+			t.Fatalf("native Bash git status should succeed: %+v", r)
+		}
 		if r := call("Bash", map[string]any{"command": "printf 'hello api\\nfrom bash\\n' > api/README.md"}); r.IsError {
 			t.Fatalf("native Bash write into write checkout should succeed: %+v", r)
 		}
@@ -285,19 +302,27 @@ func TestNativeToolsHonorReadOnlyAndDotGitGuards(t *testing.T) {
 		if bytes.Contains(cfg, []byte("hack")) && !bytes.Contains(cfg, []byte("[core]")) {
 			t.Fatalf("git config was overwritten: %s", cfg)
 		}
-	}
 
-	commit := call("Bash", map[string]any{"command": "git -C docs add GUIDE.md && git -C docs commit -m nope"})
-	if !commit.IsError {
-		t.Fatal("native Bash git commit in a read-only checkout must fail")
-	}
-	bypass := call("Bash", map[string]any{"command": "git -c color.ui=false -C docs add GUIDE.md"})
-	if !bypass.IsError {
-		t.Fatal("native Bash git -c ... -C read-only add must fail")
-	}
-	push := call("Bash", map[string]any{"command": "git -C docs push origin HEAD"})
-	if !push.IsError {
-		t.Fatal("native Bash git push in a read-only checkout must fail")
+		commit := call("Bash", map[string]any{"command": "git -C docs add GUIDE.md && git -C docs commit -m nope"})
+		if !commit.IsError {
+			t.Fatal("native Bash git commit in a read-only checkout must fail")
+		}
+		bypass := call("Bash", map[string]any{"command": "git -c color.ui=false -C docs add GUIDE.md"})
+		if !bypass.IsError {
+			t.Fatal("native Bash git -c ... -C read-only add must fail")
+		}
+		workTree := call("Bash", map[string]any{"command": "git --work-tree docs add GUIDE.md"})
+		if !workTree.IsError {
+			t.Fatal("native Bash git --work-tree read-only add must fail")
+		}
+		gitDirBypass := call("Bash", map[string]any{"command": "git --git-dir " + mgr.GitDir("docs") + " --work-tree docs add GUIDE.md"})
+		if !gitDirBypass.IsError {
+			t.Fatal("native Bash git --git-dir read-only add must fail")
+		}
+		push := call("Bash", map[string]any{"command": "git -C docs push origin HEAD"})
+		if !push.IsError {
+			t.Fatal("native Bash git push in a read-only checkout must fail")
+		}
 	}
 	head := exec.Command("git", "--git-dir", mgr.GitDir("docs"), "rev-parse", "HEAD")
 	headOut, err := head.CombinedOutput()

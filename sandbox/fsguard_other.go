@@ -2,10 +2,13 @@
 
 package sandbox
 
+import "fmt"
+
 func applyFSGuard(FSGuardConfig) error {
-	// Landlock is Linux-specific. Callers still install the git wrapper and
-	// native file-tool policy; residual shell write risk is documented.
-	return nil
+	// Landlock and the Linux mount helper are required to keep native Bash
+	// from writing read-only checkouts. Refuse the command rather than
+	// running the shell unguarded.
+	return fmt.Errorf("native bash git guard requires Linux Landlock")
 }
 
 func dropFSGuardCaps() error { return nil }

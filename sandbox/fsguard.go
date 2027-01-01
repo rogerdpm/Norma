@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
@@ -68,23 +69,24 @@ func (t guardedFileTool) Call(ctx context.Context, input json.RawMessage, tc *to
 		FilePath string `json:"file_path"`
 	}
 	_ = json.Unmarshal(input, &args)
-	if err := t.checkPath(args.FilePath, tc); err != nil {
+	resolved, err := t.checkPath(args.FilePath, tc)
+	if err != nil {
 		return tool.Errorf("Error: " + err.Error()), nil
 	}
-	return t.CoreTool.Call(ctx, input, tc)
+	return t.CoreTool.Call(ctx, rewriteFilePath(input, resolved), tc)
 }
 
-func (t guardedFileTool) checkPath(filePath string, tc *tool.ToolContext) error {
+func (t guardedFileTool) checkPath(filePath string, tc *tool.ToolContext) (string, error) {
 	workDir := t.workDir
 	if tc != nil && tc.WorkingDir != "" {
 		workDir = tc.WorkingDir
 	}
 	if workDir == "" {
-		return fmt.Errorf("working directory is required")
+		return "", fmt.Errorf("working directory is required")
 	}
 	absWork, err := filepath.Abs(workDir)
 	if err != nil {
-		return err
+		return "", err
 	}
 	resolved := filePath
 	if !filepath.IsAbs(resolved) {
@@ -92,14 +94,14 @@ func (t guardedFileTool) checkPath(filePath string, tc *tool.ToolContext) error 
 	}
 	absPath, err := filepath.Abs(resolved)
 	if err != nil {
-		return err
+		return "", err
 	}
 	rel, err := filepath.Rel(absWork, absPath)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("path %q escapes the workspace", filePath)
+		return "", fmt.Errorf("path %q escapes the workspace", filePath)
 	}
 	if err := t.policy.CheckWrite(filepath.ToSlash(rel)); err != nil {
-		return err
+		return "", err
 	}
 	resolvedWork, err := filepath.EvalSymlinks(absWork)
 	if err != nil {
@@ -118,9 +120,25 @@ func (t guardedFileTool) checkPath(filePath string, tc *tool.ToolContext) error 
 	}
 	resolvedRel, err := filepath.Rel(resolvedWork, resolvedTarget)
 	if err != nil || resolvedRel == ".." || strings.HasPrefix(resolvedRel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("path %q escapes the workspace", filePath)
+		return "", fmt.Errorf("path %q escapes the workspace", filePath)
 	}
-	return t.policy.CheckWrite(filepath.ToSlash(resolvedRel))
+	if err := t.policy.CheckWrite(filepath.ToSlash(resolvedRel)); err != nil {
+		return "", err
+	}
+	return resolvedTarget, nil
+}
+
+func rewriteFilePath(input json.RawMessage, resolved string) json.RawMessage {
+	var payload map[string]any
+	if err := json.Unmarshal(input, &payload); err != nil {
+		return input
+	}
+	payload["file_path"] = resolved
+	out, err := json.Marshal(payload)
+	if err != nil {
+		return input
+	}
+	return out
 }
 
 type guardedBashTool struct {
@@ -171,7 +189,7 @@ func RunFSGuard(args []string) int {
 		fmt.Fprintf(os.Stderr, "fs guard: parse config: %v\n", err)
 		return 126
 	}
-	if os.Getenv(gitFSGuardStageEnv) != "landlock" {
+	if runtime.GOOS == "linux" && os.Getenv(gitFSGuardStageEnv) != "landlock" {
 		helper := filepath.Join(filepath.Dir(cfgPath), "mount-guard.sh")
 		if st, err := os.Stat(helper); err == nil && !st.IsDir() { // #nosec G703 -- helper path is derived from the harness config file
 			argv := append([]string{helper}, args...)

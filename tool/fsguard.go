@@ -30,6 +30,9 @@ func applyGitFSGuard(cmd *exec.Cmd, env []string) {
 	}
 	exe, err := os.Executable()
 	if err != nil || exe == "" {
+		// The git filesystem guard is required. Do not fall back to an unguarded shell.
+		cmd.Path = ""
+		cmd.Args = nil
 		return
 	}
 	origPath := cmd.Path
@@ -38,6 +41,8 @@ func applyGitFSGuard(cmd *exec.Cmd, env []string) {
 		origPath = origArgs[0]
 	}
 	if origPath == "" {
+		cmd.Path = ""
+		cmd.Args = nil
 		return
 	}
 	if len(origArgs) == 0 {
