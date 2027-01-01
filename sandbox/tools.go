@@ -45,6 +45,12 @@ type FileWritePolicy struct {
 	ReadOnlyDirs []string
 }
 
+// CheckWrite reports whether cleanRel (slash-separated, workspace-relative)
+// may be modified under this policy.
+func (p FileWritePolicy) CheckWrite(cleanRel string) error {
+	return p.checkWrite(cleanRel)
+}
+
 func (p FileWritePolicy) checkWrite(cleanRel string) error {
 	parts := strings.Split(cleanRel, "/")
 	if p.BlockDotGit {

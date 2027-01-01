@@ -29,10 +29,24 @@ When repositories are checked out, Norma registers:
 
 Rules enforced by the tools:
 - `repository` accepts either `checkout_dir` or `full_name`.
-- Read-only repositories reject `git_branch`, `git_commit`, and `git_push` with `Push rejected: repository <full_name> is read-only in this workspace. A workspace admin can change it to write access.`, set `remote.origin.pushurl = disabled://read-only`, install a harness-owned `pre-push` hook, and block file writes in read-only checkout directories.
+- Read-only repositories reject `git_branch`, `git_commit`, and `git_push` with `Push rejected: repository <full_name> is read-only in this workspace. A workspace admin can change it to write access.`, set `remote.origin.pushurl = disabled://read-only`, and block file writes in read-only checkout directories.
 - Writes to `.git` internals are blocked on confined file tools (`sandbox.FileWritePolicy.BlockDotGit`).
 - `.github/workflows/` changes are rejected on commit and push unless `allow_workflows: true` on a write repository.
 - Pushes always target `HEAD:refs/heads/<branch>` on the payload's `clone_url` — no force push, tags, mirror push, or branch deletion.
+
+## Where read-only enforcement lives
+
+Harness `git` subprocesses always pass `-c core.hooksPath=/dev/null`, so a repository `pre-push` hook never runs for `git_*` tools. Enforcement is layered as follows:
+
+1. **`git_*` tool access checks** reject `git_branch`, `git_commit`, and `git_push` on read-only repositories.
+2. **`sandbox.FileWritePolicy`** blocks confined `write_file` / `edit_file` writes into read-only checkout directories and any `.git` path.
+3. **Native tools** (`HARNESS_ENABLE_NATIVE_TOOLS=true`): `Write` / `Edit` / `MultiEdit` use the same `FileWritePolicy`. Native `Bash` is started through a filesystem guard that relocates each checkout's `.git` directory into the private run dir, remounts read-only checkouts and relocated git dirs read-only when Linux user namespaces are available, denies remaining writes with Landlock, and puts a `git` wrapper first on `PATH` that refuses mutating git commands in read-only checkouts. Git metadata stays writable for harness `git_*` tools, which run outside the Bash guard.
+4. **`remote.origin.pushurl = disabled://read-only`** blocks a plain `git push` from a read-only checkout.
+5. **The proxy** still blocks read-only pushes server-side.
+
+On Linux, if user namespaces are unavailable the guard falls back to Landlock allow-lists: Bash can write write-checkouts and the run temp directory, and read-only checkouts plus relocated git dirs stay unwritable. Workspace-root files should then be edited with the native Write/Edit tools. On non-Linux hosts Landlock and bind mounts are unavailable. Native file tools and the git wrapper still apply; a determined shell command that invokes `/usr/bin/git` or writes files directly may bypass the wrapper. The proxy remains the server-side backstop for pushes. Native Bash cannot replace harness `git_*` tools for commit or push when git dirs are remounted read-only.
+
+Clone failures emit `RUN_ERROR` with `code: "git_checkout_failed"`. The user-facing message is mapped to a short reason (`auth failed`, `repository not found`, `ref not found`, `network or proxy error`, or `timeout`). Raw git output is redacted and written to logs only.
 
 ## Security Model & Native Tools / Sandbox Caveat
 
@@ -40,4 +54,4 @@ Rules enforced by the tools:
 - **Trusted git overrides:** Every git subprocess runs without a shell, with a minimal allowlisted environment and `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c protocol.file.allow=never -c protocol.ext.allow=never -c http.followRedirects=false -c submodule.recurse=false -c commit.gpgsign=false -c tag.gpgsign=false`.
 - **Process hardening:** `norma serve` sets `prctl(PR_SET_DUMPABLE, 0)` on Linux at startup.
 - **Redaction & cleanup:** `observability.RedactOutput` and `observability.StreamRedactor` scrub the session token, its Basic-auth base64 encoding, `Authorization` headers, and GitHub token prefixes (`ghs_`, `ghp_`, `ghu_`, `ghr_`, `github_pat_`) across tool outputs, streaming deltas, and AG-UI events (stderr capped at 2 KiB). Private temp dirs (hooks/HOME) and the run directory are deleted before emitting the terminal event.
-- **Native tools & sandbox note:** `HARNESS_SANDBOX_BACKEND=local_path` confines Norma's workspace file tools within the harness process user. Note that enabling `HARNESS_ENABLE_NATIVE_TOOLS=true` attaches Norma's in-process `tool.DefaultTools` (including a host bash tool) which currently execute directly inside the harness process rather than inside `docker_sandbox`—exposing the harness OS user and bypassing `sandbox.FileWritePolicy`. Keep `HARNESS_ENABLE_NATIVE_TOOLS=false` (the default) for Git-enabled runs until native tool execution is routed through `docker_sandbox`.
+- **Native tools:** `HARNESS_SANDBOX_BACKEND=local_path` confines Norma's workspace file tools within the harness process user. When `HARNESS_ENABLE_NATIVE_TOOLS=true` and the run has git repositories, native file tools honor `FileWritePolicy` and native Bash runs under the filesystem guard described above. When `sf_runtime.git` is absent, native tools keep their previous unguarded behaviour.

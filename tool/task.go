@@ -339,6 +339,7 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	cmd := exec.CommandContext(m.rootCtx, shell, append(flags, spec.Command)...)
 	cmd.Dir = spec.WorkingDir
 	cmd.Env = withEnv(spec.Env)
+	applyGitFSGuard(cmd, spec.Env)
 	cmd.Stdout = f
 	cmd.Stderr = f
 	setDetached(cmd)

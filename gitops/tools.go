@@ -71,10 +71,12 @@ func (m *RunManager) redactErr(s string) string {
 // verifyOriginMatches checks that remote.origin.url still equals the payload's clone_url (§5).
 func (m *RunManager) verifyOriginMatches(ctx context.Context, r *CheckedOutRepo) error {
 	res, err := runGit(ctx, gitExecSpec{
-		Dir:     r.Dir,
-		HomeDir: m.homeDir,
-		Args:    []string{"config", "--local", "--get", "remote.origin.url"},
-		Timeout: 10 * time.Second,
+		Dir:      r.Dir,
+		HomeDir:  m.homeDir,
+		GitDir:   r.GitDir,
+		WorkTree: r.Dir,
+		Args:     []string{"config", "--local", "--get", "remote.origin.url"},
+		Timeout:  10 * time.Second,
 	})
 	if err != nil || res.ExitCode != 0 {
 		return errors.New("could not verify origin remote URL")
@@ -153,14 +155,16 @@ func newGitStatusTool(mgr *RunManager) tool.CoreTool {
 			}
 			repo.mu.Lock()
 			defer repo.mu.Unlock()
-			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir); err != nil {
+			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir, repo.GitDir); err != nil {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
 			res, err := runGit(ctx, gitExecSpec{
-				Dir:     repo.Dir,
-				HomeDir: mgr.homeDir,
-				Args:    []string{"status", "--short", "--branch"},
-				Timeout: mgr.opts.CloneTimeout,
+				Dir:      repo.Dir,
+				HomeDir:  mgr.homeDir,
+				GitDir:   repo.GitDir,
+				WorkTree: repo.Dir,
+				Args:     []string{"status", "--short", "--branch"},
+				Timeout:  mgr.opts.CloneTimeout,
 			})
 			if err != nil || res.ExitCode != 0 {
 				return tool.Errorf("Error: " + mgr.redactErr(res.Stderr)), nil
@@ -212,12 +216,14 @@ func newGitDiffTool(mgr *RunManager) tool.CoreTool {
 			}
 			repo.mu.Lock()
 			defer repo.mu.Unlock()
-			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir); err != nil {
+			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir, repo.GitDir); err != nil {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
 			res, err := runGit(ctx, gitExecSpec{
 				Dir:            repo.Dir,
 				HomeDir:        mgr.homeDir,
+				GitDir:         repo.GitDir,
+				WorkTree:       repo.Dir,
 				Args:           gitArgs,
 				Timeout:        mgr.opts.CloneTimeout,
 				MaxStdoutBytes: maxDiffBytes + 4096,
@@ -280,14 +286,16 @@ func newGitLogTool(mgr *RunManager) tool.CoreTool {
 			}
 			repo.mu.Lock()
 			defer repo.mu.Unlock()
-			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir); err != nil {
+			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir, repo.GitDir); err != nil {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
 			res, err := runGit(ctx, gitExecSpec{
-				Dir:     repo.Dir,
-				HomeDir: mgr.homeDir,
-				Args:    []string{"log", "-n", strconv.Itoa(lim), "--format=%H %an <%ae> %s"},
-				Timeout: mgr.opts.CloneTimeout,
+				Dir:      repo.Dir,
+				HomeDir:  mgr.homeDir,
+				GitDir:   repo.GitDir,
+				WorkTree: repo.Dir,
+				Args:     []string{"log", "-n", strconv.Itoa(lim), "--format=%H %an <%ae> %s"},
+				Timeout:  mgr.opts.CloneTimeout,
 			})
 			if err != nil || res.ExitCode != 0 {
 				low := strings.ToLower(res.Stderr)
@@ -344,7 +352,7 @@ func newGitFetchTool(mgr *RunManager) tool.CoreTool {
 
 			repo.mu.Lock()
 			defer repo.mu.Unlock()
-			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir); err != nil {
+			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir, repo.GitDir); err != nil {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
 			if err := mgr.verifyOriginMatches(ctx, repo); err != nil {
@@ -364,6 +372,8 @@ func newGitFetchTool(mgr *RunManager) tool.CoreTool {
 			res, err := runGit(ctx, gitExecSpec{
 				Dir:              repo.Dir,
 				HomeDir:          mgr.homeDir,
+				GitDir:           repo.GitDir,
+				WorkTree:         repo.Dir,
 				Args:             gitArgs,
 				Timeout:          mgr.opts.CloneTimeout,
 				Network:          true,
@@ -421,7 +431,7 @@ func newGitBranchTool(mgr *RunManager) tool.CoreTool {
 
 			repo.mu.Lock()
 			defer repo.mu.Unlock()
-			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir); err != nil {
+			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir, repo.GitDir); err != nil {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
 
@@ -432,10 +442,12 @@ func newGitBranchTool(mgr *RunManager) tool.CoreTool {
 				gitArgs = []string{"switch", args.Name}
 			}
 			res, err := runGit(ctx, gitExecSpec{
-				Dir:     repo.Dir,
-				HomeDir: mgr.homeDir,
-				Args:    gitArgs,
-				Timeout: mgr.opts.CloneTimeout,
+				Dir:      repo.Dir,
+				HomeDir:  mgr.homeDir,
+				GitDir:   repo.GitDir,
+				WorkTree: repo.Dir,
+				Args:     gitArgs,
+				Timeout:  mgr.opts.CloneTimeout,
 			})
 			if err != nil || res.ExitCode != 0 {
 				return tool.Errorf("Error: " + mgr.redactErr(res.Stderr)), nil
@@ -494,7 +506,7 @@ func newGitCommitTool(mgr *RunManager) tool.CoreTool {
 
 			repo.mu.Lock()
 			defer repo.mu.Unlock()
-			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir); err != nil {
+			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir, repo.GitDir); err != nil {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
 
@@ -505,10 +517,12 @@ func newGitCommitTool(mgr *RunManager) tool.CoreTool {
 				addArgs = append(addArgs, ".")
 			}
 			addRes, err := runGit(ctx, gitExecSpec{
-				Dir:     repo.Dir,
-				HomeDir: mgr.homeDir,
-				Args:    addArgs,
-				Timeout: mgr.opts.CloneTimeout,
+				Dir:      repo.Dir,
+				HomeDir:  mgr.homeDir,
+				GitDir:   repo.GitDir,
+				WorkTree: repo.Dir,
+				Args:     addArgs,
+				Timeout:  mgr.opts.CloneTimeout,
 			})
 			if err != nil || addRes.ExitCode != 0 {
 				return tool.Errorf("Error staging files: " + mgr.redactErr(addRes.Stderr)), nil
@@ -516,10 +530,12 @@ func newGitCommitTool(mgr *RunManager) tool.CoreTool {
 
 			// Check staged files list using NUL-delimited, rename-disabled output so quoted/renamed paths cannot bypass policy.
 			stagedRes, err := runGit(ctx, gitExecSpec{
-				Dir:     repo.Dir,
-				HomeDir: mgr.homeDir,
-				Args:    []string{"diff", "--cached", "--name-only", "--no-renames", "-z"},
-				Timeout: 10 * time.Second,
+				Dir:      repo.Dir,
+				HomeDir:  mgr.homeDir,
+				GitDir:   repo.GitDir,
+				WorkTree: repo.Dir,
+				Args:     []string{"diff", "--cached", "--name-only", "--no-renames", "-z"},
+				Timeout:  10 * time.Second,
 			})
 			if err != nil || stagedRes.ExitCode != 0 {
 				return tool.Errorf("Error inspecting staged changes: " + mgr.redactErr(stagedRes.Stderr)), nil
@@ -534,7 +550,7 @@ func newGitCommitTool(mgr *RunManager) tool.CoreTool {
 
 			if !repo.Spec.AllowWorkflows && touchesWorkflows(stagedFiles) {
 				// Unstage so rejected workflow edits don't linger staged.
-				_, _ = runGit(ctx, gitExecSpec{Dir: repo.Dir, HomeDir: mgr.homeDir, Args: []string{"reset", "--", ".github/workflows"}, Timeout: 10 * time.Second})
+				_, _ = runGit(ctx, gitExecSpec{Dir: repo.Dir, HomeDir: mgr.homeDir, GitDir: repo.GitDir, WorkTree: repo.Dir, Args: []string{"reset", "--", ".github/workflows"}, Timeout: 10 * time.Second})
 				return tool.Errorf(WorkflowsDisallowedMessage), nil
 			}
 
@@ -545,20 +561,24 @@ func newGitCommitTool(mgr *RunManager) tool.CoreTool {
 				"commit", "-m", msg,
 			}
 			cRes, err := runGit(ctx, gitExecSpec{
-				Dir:     repo.Dir,
-				HomeDir: mgr.homeDir,
-				Args:    commitArgs,
-				Timeout: mgr.opts.CloneTimeout,
+				Dir:      repo.Dir,
+				HomeDir:  mgr.homeDir,
+				GitDir:   repo.GitDir,
+				WorkTree: repo.Dir,
+				Args:     commitArgs,
+				Timeout:  mgr.opts.CloneTimeout,
 			})
 			if err != nil || cRes.ExitCode != 0 {
 				return tool.Errorf("Error committing: " + mgr.redactErr(cRes.Stderr)), nil
 			}
 
 			shaRes, _ := runGit(ctx, gitExecSpec{
-				Dir:     repo.Dir,
-				HomeDir: mgr.homeDir,
-				Args:    []string{"rev-parse", "HEAD"},
-				Timeout: 10 * time.Second,
+				Dir:      repo.Dir,
+				HomeDir:  mgr.homeDir,
+				GitDir:   repo.GitDir,
+				WorkTree: repo.Dir,
+				Args:     []string{"rev-parse", "HEAD"},
+				Timeout:  10 * time.Second,
 			})
 			sha := strings.TrimSpace(shaRes.Stdout)
 			return tool.Text(fmt.Sprintf("Committed %s in %s", sha, repo.Spec.FullName)), nil
@@ -596,7 +616,7 @@ func newGitPushTool(mgr *RunManager) tool.CoreTool {
 
 			repo.mu.Lock()
 			defer repo.mu.Unlock()
-			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir); err != nil {
+			if err := verifyRealCheckoutDir(mgr.runDir, repo.Dir, repo.GitDir); err != nil {
 				return tool.Errorf("Error: " + err.Error()), nil
 			}
 			if err := mgr.verifyOriginMatches(ctx, repo); err != nil {
@@ -606,10 +626,12 @@ func newGitPushTool(mgr *RunManager) tool.CoreTool {
 			branch := strings.TrimSpace(args.Branch)
 			if branch == "" {
 				brRes, berr := runGit(ctx, gitExecSpec{
-					Dir:     repo.Dir,
-					HomeDir: mgr.homeDir,
-					Args:    []string{"symbolic-ref", "--short", "HEAD"},
-					Timeout: 10 * time.Second,
+					Dir:      repo.Dir,
+					HomeDir:  mgr.homeDir,
+					GitDir:   repo.GitDir,
+					WorkTree: repo.Dir,
+					Args:     []string{"symbolic-ref", "--short", "HEAD"},
+					Timeout:  10 * time.Second,
 				})
 				if berr != nil || brRes.ExitCode != 0 || strings.TrimSpace(brRes.Stdout) == "" {
 					return tool.Errorf("Error: HEAD is detached; specify branch explicitly"), nil
@@ -633,10 +655,12 @@ func newGitPushTool(mgr *RunManager) tool.CoreTool {
 					diffArgs = []string{"ls-tree", "-r", "--name-only", "-z", "HEAD"}
 				}
 				dRes, derr := runGit(ctx, gitExecSpec{
-					Dir:     repo.Dir,
-					HomeDir: mgr.homeDir,
-					Args:    diffArgs,
-					Timeout: 10 * time.Second,
+					Dir:      repo.Dir,
+					HomeDir:  mgr.homeDir,
+					GitDir:   repo.GitDir,
+					WorkTree: repo.Dir,
+					Args:     diffArgs,
+					Timeout:  10 * time.Second,
 				})
 				if derr != nil || dRes.ExitCode != 0 {
 					return tool.Errorf("Error verifying workflow policy before push: " + mgr.redactErr(dRes.Stderr)), nil
@@ -653,6 +677,8 @@ func newGitPushTool(mgr *RunManager) tool.CoreTool {
 			pushRes, err := runGit(ctx, gitExecSpec{
 				Dir:              repo.Dir,
 				HomeDir:          mgr.homeDir,
+				GitDir:           repo.GitDir,
+				WorkTree:         repo.Dir,
 				Args:             []string{"push", "--", repo.Spec.CloneURL, "HEAD:refs/heads/" + branch},
 				Timeout:          mgr.opts.CloneTimeout,
 				Network:          true,
@@ -669,10 +695,12 @@ func newGitPushTool(mgr *RunManager) tool.CoreTool {
 			}
 
 			shaRes, _ := runGit(ctx, gitExecSpec{
-				Dir:     repo.Dir,
-				HomeDir: mgr.homeDir,
-				Args:    []string{"rev-parse", "HEAD"},
-				Timeout: 10 * time.Second,
+				Dir:      repo.Dir,
+				HomeDir:  mgr.homeDir,
+				GitDir:   repo.GitDir,
+				WorkTree: repo.Dir,
+				Args:     []string{"rev-parse", "HEAD"},
+				Timeout:  10 * time.Second,
 			})
 			sha := strings.TrimSpace(shaRes.Stdout)
 			return tool.Text(fmt.Sprintf("Pushed %s to %s branch %s", sha, repo.Spec.FullName, branch)), nil

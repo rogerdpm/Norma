@@ -86,6 +86,8 @@ type gitExecSpec struct {
 	KillCh           <-chan error // optional external abort (e.g. disk size limit)
 	MaxStdoutBytes   int          // optional stdout capture limit; defaults to defaultMaxStdoutBytes
 	MaxStderrBytes   int          // optional stderr capture limit; defaults to defaultMaxStderrBytes
+	GitDir           string       // optional relocated git directory
+	WorkTree         string       // optional work tree when GitDir is set
 }
 
 type gitExecResult struct {
@@ -140,6 +142,16 @@ func runGit(ctx context.Context, spec gitExecSpec) (gitExecResult, error) {
 	fullArgs := append(trustedGitConfigFlags(), spec.Args...)
 
 	env := allowlistedGitEnv(spec.HomeDir)
+	if spec.GitDir != "" {
+		env = append(env, "GIT_DIR="+spec.GitDir)
+		workTree := spec.WorkTree
+		if workTree == "" {
+			workTree = spec.Dir
+		}
+		if workTree != "" {
+			env = append(env, "GIT_WORK_TREE="+workTree)
+		}
+	}
 	var tokenFile *os.File
 
 	if spec.Network {
@@ -295,9 +307,9 @@ func dirSizeBytes(dir string) int64 {
 	return total
 }
 
-// verifyRealCheckoutDir confirms checkoutDir and checkoutDir/.git are real
-// directories inside runDir and not symlinks (§5).
-func verifyRealCheckoutDir(runDir, checkoutDir string) error {
+// verifyRealCheckoutDir confirms checkoutDir is a real directory inside runDir
+// and that .git is either a real directory or a gitfile pointing at gitDir.
+func verifyRealCheckoutDir(runDir, checkoutDir, gitDir string) error {
 	absRun, err := filepath.EvalSymlinks(runDir)
 	if err != nil {
 		return fmt.Errorf("verify run directory: %w", err)
@@ -322,8 +334,58 @@ func verifyRealCheckoutDir(runDir, checkoutDir string) error {
 	if err != nil {
 		return fmt.Errorf(".git directory missing: %w", err)
 	}
-	if ginfo.Mode()&os.ModeSymlink != 0 || !ginfo.IsDir() {
+	if ginfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New(".git must not be a symlink")
+	}
+	if ginfo.IsDir() {
+		if gitDir != "" {
+			resolvedGit, err := filepath.EvalSymlinks(dotGit)
+			if err != nil {
+				return err
+			}
+			want, err := filepath.EvalSymlinks(gitDir)
+			if err != nil {
+				want = gitDir
+			}
+			if resolvedGit != want {
+				return errors.New(".git directory does not match relocated git dir")
+			}
+		}
+		return nil
+	}
+	if gitDir == "" {
 		return errors.New(".git must be a real directory, not a symlink")
+	}
+	data, err := os.ReadFile(dotGit)
+	if err != nil {
+		return fmt.Errorf("read .git gitfile: %w", err)
+	}
+	line := strings.TrimSpace(string(data))
+	const prefix = "gitdir:"
+	if !strings.HasPrefix(strings.ToLower(line), prefix) {
+		return errors.New(".git gitfile is invalid")
+	}
+	target := strings.TrimSpace(line[len(prefix):])
+	if target == "" {
+		return errors.New(".git gitfile is invalid")
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(resolved, target)
+	}
+	got, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		return fmt.Errorf("resolve gitdir: %w", err)
+	}
+	want, err := filepath.EvalSymlinks(gitDir)
+	if err != nil {
+		want = gitDir
+	}
+	if got != want {
+		return errors.New(".git gitfile does not match relocated git dir")
+	}
+	gdirInfo, err := os.Lstat(gitDir)
+	if err != nil || !gdirInfo.IsDir() || gdirInfo.Mode()&os.ModeSymlink != 0 {
+		return errors.New("relocated git dir must be a real directory")
 	}
 	return nil
 }

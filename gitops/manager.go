@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -88,24 +89,27 @@ type CheckedOutRepo struct {
 	Identity     contracts.SFGitIdentity
 	EffectiveRef string
 	Dir          string
+	GitDir       string
 	InitialSHA   string
 	mu           sync.Mutex
 }
 
 // RunManager owns per-run repository checkouts, private temp dirs, locks, and cleanup.
 type RunManager struct {
-	runDir       string
-	privateDir   string
-	homeDir      string
-	hooksRoot    string
-	sessionToken string
-	opts         Options
-	repos        []*CheckedOutRepo
-	byDir        map[string]*CheckedOutRepo
-	byFullName   map[string]*CheckedOutRepo
-	hasWrite     bool
-	runCancel    context.CancelFunc
-	cleanupOnce  sync.Once
+	runDir           string
+	privateDir       string
+	homeDir          string
+	hooksRoot        string
+	sessionToken     string
+	opts             Options
+	repos            []*CheckedOutRepo
+	byDir            map[string]*CheckedOutRepo
+	byFullName       map[string]*CheckedOutRepo
+	hasWrite         bool
+	runCancel        context.CancelFunc
+	cleanupOnce      sync.Once
+	nativeGuard      NativeGuardConfig
+	nativeGuardReady bool
 }
 
 // EventEmitter receives normalized git_checkout tool start/end events.
@@ -380,7 +384,7 @@ func (m *RunManager) checkoutOne(ctx context.Context, spec contracts.SFGitReposi
 		}
 	}
 
-	if err := verifyRealCheckoutDir(m.runDir, targetDir); err != nil {
+	if err := verifyRealCheckoutDir(m.runDir, targetDir, ""); err != nil {
 		return nil, &CheckoutError{Message: fmt.Sprintf("git_checkout_failed: could not check out %s: %v", spec.FullName, err)}
 	}
 
@@ -494,17 +498,14 @@ func (m *RunManager) configureLocalRepo(ctx context.Context, targetDir string, s
 	if spec.Access == "write" {
 		configs = append(configs, [2]string{"remote.origin.pushurl", spec.CloneURL})
 	} else {
+		// Harness git commands pass -c core.hooksPath=/dev/null, so a pre-push
+		// hook would never run. Read-only enforcement lives in git_* tool
+		// checks, FileWritePolicy, native-tool guards, this disabled pushurl,
+		// and the proxy.
 		configs = append(configs,
 			[2]string{"remote.origin.pushurl", "disabled://read-only"},
 			[2]string{"protocol.disabled.allow", "never"},
 		)
-		hookPath := filepath.Join(hooksDir, "pre-push")
-		msg := ReadOnlyRejectMessage(spec.FullName)
-		script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' %q >&2\nexit 1\n", msg)
-		// #nosec G306 -- git pre-push hook must be executable by owner only
-		if err := os.WriteFile(hookPath, []byte(script), 0o700); err != nil {
-			return err
-		}
 	}
 
 	for _, kv := range configs {
@@ -569,40 +570,45 @@ func (m *RunManager) formatCheckoutError(spec contracts.SFGitRepository, ref str
 			return context.Canceled
 		}
 		if errors.Is(res.KilledBy, context.DeadlineExceeded) {
-			secs := int(m.opts.CloneTimeout.Seconds())
 			return &CheckoutError{
-				Message: fmt.Sprintf("git_checkout_failed: could not check out %s (branch %s): checkout timed out after %d seconds.", spec.FullName, ref, secs),
+				Message: fmt.Sprintf("git_checkout_failed: could not check out %s (branch %s): timeout.", spec.FullName, ref),
 			}
 		}
 	}
 	if res.TimedOut {
-		secs := int(m.opts.CloneTimeout.Seconds())
 		return &CheckoutError{
-			Message: fmt.Sprintf("git_checkout_failed: could not check out %s (branch %s): checkout timed out after %d seconds.", spec.FullName, ref, secs),
+			Message: fmt.Sprintf("git_checkout_failed: could not check out %s (branch %s): timeout.", spec.FullName, ref),
 		}
 	}
+	raw := strings.TrimSpace(res.Stderr)
+	if raw == "" && err != nil {
+		raw = err.Error()
+	}
+	redactedRaw := observability.TruncateRedacted(raw, maxStderrEventBytes, m.sessionToken)
+	if redactedRaw != "" {
+		slog.Error("git checkout failed",
+			"repository", spec.FullName,
+			"ref", ref,
+			"detail", redactedRaw,
+		)
+	}
+
 	low := strings.ToLower(res.Stderr)
+	if err != nil {
+		low += " " + strings.ToLower(err.Error())
+	}
 	var reason string
 	switch {
-	case strings.Contains(low, "401") || strings.Contains(low, "authentication failed") || strings.Contains(low, "terminal prompts disabled"):
-		reason = "authentication to the gateway failed or the session expired"
-	case strings.Contains(low, "403") || strings.Contains(low, "forbidden"):
-		reason = "access denied by the gateway"
-	case strings.Contains(low, "404") || strings.Contains(low, "repository not found") || strings.Contains(low, "not found"):
-		if isMissingRemoteBranch(res.Stderr) {
-			reason = fmt.Sprintf("branch %q not found in repository", ref)
-		} else {
-			reason = "repository not found or no longer available to this workspace"
-		}
+	case strings.Contains(low, "401") || strings.Contains(low, "403") ||
+		strings.Contains(low, "authentication failed") || strings.Contains(low, "terminal prompts disabled") ||
+		strings.Contains(low, "forbidden"):
+		reason = "auth failed"
+	case isMissingRemoteBranch(res.Stderr) || (strings.Contains(low, "remote branch") && strings.Contains(low, "not found")):
+		reason = "ref not found"
+	case strings.Contains(low, "404") || strings.Contains(low, "repository not found"):
+		reason = "repository not found"
 	default:
-		detail := strings.TrimSpace(observability.TruncateRedacted(res.Stderr, maxStderrEventBytes, m.sessionToken))
-		if detail == "" && err != nil {
-			detail = observability.TruncateRedacted(err.Error(), maxStderrEventBytes, m.sessionToken)
-		}
-		if detail == "" {
-			detail = "git clone failed"
-		}
-		reason = detail
+		reason = "network or proxy error"
 	}
 	return &CheckoutError{
 		Message: fmt.Sprintf("git_checkout_failed: could not check out %s (branch %s): %s.", spec.FullName, ref, reason),
