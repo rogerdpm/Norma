@@ -105,6 +105,19 @@ func ValidationFailedError(msg string) *AGUIError {
 	return &AGUIError{StatusCode: http.StatusBadRequest, Code: "VALIDATION_ERROR", Message: msg}
 }
 
+func MCPConfigInvalidError(reason string) *AGUIError {
+	clean := strings.TrimSpace(strings.TrimPrefix(reason, "mcp_config_invalid:"))
+	clean = strings.TrimSpace(clean)
+	if clean == "" {
+		clean = "invalid sf_runtime.mcp configuration"
+	}
+	return &AGUIError{
+		StatusCode: http.StatusBadRequest,
+		Code:       "mcp_config_invalid",
+		Message:    "mcp_config_invalid: " + clean,
+	}
+}
+
 func RunNotFoundError(msg string) *AGUIError {
 	if msg == "" {
 		msg = "No run is waiting on this thread."
@@ -179,6 +192,78 @@ type RunAgentInput struct {
 	Resume         []ResumeEntry  `json:"resume,omitempty"`
 }
 
+func validateRawMCPBlock(mcpRaw any) error {
+	mcpObj, isObj := mcpRaw.(map[string]any)
+	if !isObj {
+		return MCPConfigInvalidError("sf_runtime.mcp must be an object")
+	}
+	verRaw, hasVer := mcpObj["version"]
+	if !hasVer || verRaw == nil {
+		return MCPConfigInvalidError("sf_runtime.mcp.version is required")
+	}
+	switch v := verRaw.(type) {
+	case float64:
+		if v != float64(int(v)) || int(v) != contracts.MCPContractVersion {
+			return MCPConfigInvalidError(fmt.Sprintf("sf_runtime.mcp.version must be %d", contracts.MCPContractVersion))
+		}
+	case int:
+		if v != contracts.MCPContractVersion {
+			return MCPConfigInvalidError(fmt.Sprintf("sf_runtime.mcp.version must be %d", contracts.MCPContractVersion))
+		}
+	default:
+		return MCPConfigInvalidError("sf_runtime.mcp.version must be integer 1")
+	}
+	if _, ok := mcpObj["proxy_base_url"].(string); !ok {
+		return MCPConfigInvalidError("sf_runtime.mcp.proxy_base_url must be a string")
+	}
+	serversRaw, hasServers := mcpObj["servers"]
+	if !hasServers || serversRaw == nil {
+		return MCPConfigInvalidError("sf_runtime.mcp.servers must be an array")
+	}
+	serversSlice, isArr := serversRaw.([]any)
+	if !isArr {
+		return MCPConfigInvalidError("sf_runtime.mcp.servers must be an array")
+	}
+	if len(serversSlice) > contracts.MaxMCPServersPerRun {
+		return MCPConfigInvalidError(fmt.Sprintf("sf_runtime.mcp.servers exceeds maximum of %d servers per run", contracts.MaxMCPServersPerRun))
+	}
+	for i, item := range serversSlice {
+		srvObj, ok := item.(map[string]any)
+		if !ok {
+			return MCPConfigInvalidError(fmt.Sprintf("sf_runtime.mcp.servers[%d] must be an object", i))
+		}
+		for _, reqStr := range []string{"id", "name", "display_name", "description", "url", "transport"} {
+			v, exists := srvObj[reqStr]
+			if !exists || v == nil {
+				return MCPConfigInvalidError(fmt.Sprintf("sf_runtime.mcp.servers[%d].%s is required", i, reqStr))
+			}
+			if _, isStr := v.(string); !isStr {
+				return MCPConfigInvalidError(fmt.Sprintf("sf_runtime.mcp.servers[%d].%s must be a string", i, reqStr))
+			}
+		}
+		if tp, exists := srvObj["tool_prefix"]; exists && tp != nil {
+			tpStr, isStr := tp.(string)
+			if !isStr || tpStr == "" {
+				return MCPConfigInvalidError(fmt.Sprintf("sf_runtime.mcp.servers[%d].tool_prefix must be a non-empty string", i))
+			}
+		}
+		for _, listField := range []string{"allowed_tools", "denied_tools"} {
+			if lv, exists := srvObj[listField]; exists && lv != nil {
+				arr, isArr := lv.([]any)
+				if !isArr {
+					return MCPConfigInvalidError(fmt.Sprintf("sf_runtime.mcp.servers[%d].%s must be an array of strings or null", i, listField))
+				}
+				for _, elem := range arr {
+					if _, isStr := elem.(string); !isStr {
+						return MCPConfigInvalidError(fmt.Sprintf("sf_runtime.mcp.servers[%d].%s must contain only strings", i, listField))
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // ParseSFRuntime extracts and validates forwardedProps.sf_runtime (returns nil, nil if absent).
 // Malformed or wrongly typed a2ui capabilities are treated as unsupported (nil) per
 // a2ui-over-agui-spec §3.6 — they must not fail the whole request with HTTP 400.
@@ -232,6 +317,11 @@ func ParseSFRuntime(forwardedProps map[string]any) (*contracts.SFRuntimeConfig, 
 			return nil, ValidationFailedError("sf_runtime.git.repositories must be an array.")
 		}
 	}
+	if mcpRaw, ok := cp["mcp"]; ok && mcpRaw != nil {
+		if err := validateRawMCPBlock(mcpRaw); err != nil {
+			return nil, err
+		}
+	}
 	b, err := json.Marshal(cp)
 	if err != nil {
 		return nil, ValidationFailedError("Invalid sf_runtime configuration.")
@@ -241,6 +331,9 @@ func ParseSFRuntime(forwardedProps map[string]any) (*contracts.SFRuntimeConfig, 
 		return nil, ValidationFailedError("Invalid sf_runtime configuration.")
 	}
 	if err := cfg.Validate(); err != nil {
+		if mcpErr, ok := contracts.IsMCPConfigError(err); ok {
+			return nil, MCPConfigInvalidError(mcpErr.Reason)
+		}
 		return nil, ValidationFailedError(err.Error())
 	}
 	return &cfg, nil

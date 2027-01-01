@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Autumn-27/norma/gitops"
+	"github.com/Autumn-27/norma/mcp"
 )
 
 // Config holds all HARNESS_* and SF_* runtime settings.
@@ -46,6 +47,11 @@ type Config struct {
 	GitMaxRepoMB           int64
 	GitMaxTotalMB          int64
 	GitCredentialHelper    string
+
+	// Optional Runtime MCP timeout overrides (defaults: 20s server, 45s overall, 60s tool call).
+	MCPServerConnectTimeout  time.Duration
+	MCPOverallConnectTimeout time.Duration
+	MCPToolCallTimeout       time.Duration
 }
 
 // ConfigFromEnv loads Config from environment variables using agent_harnesses conventions.
@@ -140,6 +146,15 @@ func ConfigFromEnv() Config {
 		GitMaxRepoMB:           gitMaxRepoMB,
 		GitMaxTotalMB:          gitMaxTotalMB,
 		GitCredentialHelper:    strings.TrimSpace(os.Getenv("HARNESS_GIT_CREDENTIAL_HELPER")),
+	}
+}
+
+// MCPOptions builds mcp.RuntimeOptions from Config with contract v1 defaults.
+func (c Config) MCPOptions() mcp.RuntimeOptions {
+	return mcp.RuntimeOptions{
+		ServerConnectTimeout:  c.MCPServerConnectTimeout,
+		OverallConnectTimeout: c.MCPOverallConnectTimeout,
+		ToolCallTimeout:       c.MCPToolCallTimeout,
 	}
 }
 

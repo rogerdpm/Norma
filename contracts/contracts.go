@@ -209,6 +209,7 @@ type SFRuntimeConfig struct {
 	StatelessHistory bool                `json:"stateless_history,omitempty"`
 	A2UI             *SFA2UICapabilities `json:"a2ui,omitempty"`
 	Git              *SFGitConfig        `json:"git,omitempty"`
+	MCP              *SFMCPConfig        `json:"mcp,omitempty"`
 }
 
 // Validate checks required SFRuntimeConfig fields without ever returning SessionToken in errors.
@@ -232,6 +233,11 @@ func (c *SFRuntimeConfig) Validate() error {
 	}
 	if c.Git != nil {
 		if err := c.Git.Validate(); err != nil {
+			return err
+		}
+	}
+	if c.MCP != nil {
+		if err := c.MCP.Validate(); err != nil {
 			return err
 		}
 	}
