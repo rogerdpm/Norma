@@ -186,6 +186,26 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 		defer gitMgr.Cleanup()
 	}
 
+	// Step 2: Connect per-run Runtime MCP servers before assembling tools or calling the model (§4.2 & §9).
+	var runtimeMCP *mcp.RuntimeManager
+	if task.SFRuntime != nil && task.SFRuntime.MCP.HasServers() {
+		mgr, err := mcp.ConnectRuntime(ctx, task.SFRuntime.MCP, sessionToken, h.cfg.MCPOptions(), func(ev contracts.HarnessEvent) {
+			evCh <- ev
+		})
+		if err != nil {
+			cat := "cancelled"
+			msg := "Run cancelled during MCP connect."
+			if !errors.Is(err, context.Canceled) && !errors.Is(ctx.Err(), context.Canceled) {
+				cat = "provider"
+				msg = observability.TruncateRedacted(err.Error(), 2048, sessionToken)
+			}
+			evCh <- contracts.HarnessEvent{Kind: contracts.EventError, ErrorMsg: msg, Category: cat}
+			return
+		}
+		runtimeMCP = mgr
+		defer runtimeMCP.Close()
+	}
+
 	// Assemble tools: workspace-confined file tools by default (or native Norma tools if opted in).
 	var tools []tool.CoreTool
 	if h.cfg.EnableNativeBashTools {
@@ -216,8 +236,12 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 	if gitMgr != nil {
 		tools = append(tools, gitops.Tools(gitMgr)...)
 	}
-	if h.mcpManager != nil {
+	// Never merge process-wide MCP servers (HARNESS_MCP_CONFIG_PATH) into Software Factory runs (§5 & §9).
+	if task.SFRuntime == nil && h.mcpManager != nil {
 		tools = append(tools, h.mcpManager.CoreTools()...)
+	}
+	if runtimeMCP != nil {
+		tools = append(tools, runtimeMCP.CoreTools()...)
 	}
 
 	var collector *a2ui.SurfaceCollector
@@ -252,6 +276,11 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 	if gitMgr != nil {
 		systemSegs = append(systemSegs, gitops.SystemPromptSection(gitMgr.Repos()))
 	}
+	if runtimeMCP != nil {
+		if mcpSection := mcp.RuntimeSystemPromptSection(runtimeMCP.ConnectedServers()); mcpSection != "" {
+			systemSegs = append(systemSegs, mcpSection)
+		}
+	}
 
 	// Merge approval-gated tool set.
 	approvalSet := make(map[string]bool, len(h.cfg.ApprovalTools)+len(task.ApprovalTools))
@@ -283,7 +312,7 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 			wrappedTools = append(wrappedTools, ct)
 			continue
 		}
-		needsApproval := approvalSet[name] || (h.mcpManager != nil && h.mcpManager.RequiresApproval(name))
+		needsApproval := approvalSet[name] || (task.SFRuntime == nil && h.mcpManager != nil && h.mcpManager.RequiresApproval(name))
 		if needsApproval {
 			wrappedTools = append(wrappedTools, forceApprovalTool{CoreTool: ct})
 		} else {
@@ -295,7 +324,7 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 		if a2ui.ToolNames[toolName] {
 			return permission.Allowed()
 		}
-		needsApproval := approvalSet[toolName] || (h.mcpManager != nil && h.mcpManager.RequiresApproval(toolName))
+		needsApproval := approvalSet[toolName] || (task.SFRuntime == nil && h.mcpManager != nil && h.mcpManager.RequiresApproval(toolName))
 		if !needsApproval {
 			return permission.Allowed()
 		}
@@ -428,7 +457,10 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 	}
 	flushText()
 
-	// Clean up repository checkouts and private temp directories before emitting terminal event (§4.8).
+	// Clean up per-run MCP sessions and repository checkouts before emitting terminal event (§4.8).
+	if runtimeMCP != nil {
+		runtimeMCP.Close()
+	}
 	if gitMgr != nil {
 		gitMgr.Cleanup()
 	}
