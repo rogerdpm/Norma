@@ -29,18 +29,18 @@ import (
 
 // Runtime MCP v1 defaults matching the contract brief (§4.2–§4.5).
 const (
-	RuntimeMCPProtocolVersion         = "2025-03-26"
-	DefaultRuntimeServerTimeout       = 20 * time.Second
-	DefaultRuntimeOverallTimeout      = 45 * time.Second
-	DefaultRuntimeToolCallTimeout     = 60 * time.Second
-	DefaultRuntimeMaxListPages        = 5
-	DefaultRuntimeMaxToolsPerServer   = 128
-	DefaultRuntimeMaxToolsPerRun      = 256
-	RuntimeMaxToolDescriptionChars    = 1024
-	RuntimeMaxPromptDescriptionChars  = 300
-	RuntimeMaxToolResultBytes         = 256 * 1024
-	runtimeMaxHTTPResponseBytes       = 4 << 20 // 4 MiB
-	runtimeCloseDeleteTimeout         = 3 * time.Second
+	RuntimeMCPProtocolVersion        = "2025-03-26"
+	DefaultRuntimeServerTimeout      = 20 * time.Second
+	DefaultRuntimeOverallTimeout     = 45 * time.Second
+	DefaultRuntimeToolCallTimeout    = 60 * time.Second
+	DefaultRuntimeMaxListPages       = 5
+	DefaultRuntimeMaxToolsPerServer  = 128
+	DefaultRuntimeMaxToolsPerRun     = 256
+	RuntimeMaxToolDescriptionChars   = 1024
+	RuntimeMaxPromptDescriptionChars = 300
+	RuntimeMaxToolResultBytes        = 256 * 1024
+	runtimeMaxHTTPResponseBytes      = 4 << 20 // 4 MiB
+	runtimeCloseDeleteTimeout        = 3 * time.Second
 )
 
 var mcpHandleRedactRe = regexp.MustCompile(`mcph_[0-9a-hjkmnp-tv-z]{26}`)
@@ -639,13 +639,13 @@ type RuntimeManager struct {
 	opts         RuntimeOptions
 	sessionToken string
 
-	mu               sync.RWMutex
-	servers          map[string]*runtimeConnectedServer
-	connectedSpecs   []contracts.SFMCPServer
-	toolsByName      map[string]RuntimeRegisteredTool
-	registeredTools  []RuntimeRegisteredTool
-	summaries        []RuntimeServerSummary
-	cleanedUp        bool
+	mu              sync.RWMutex
+	servers         map[string]*runtimeConnectedServer
+	connectedSpecs  []contracts.SFMCPServer
+	toolsByName     map[string]RuntimeRegisteredTool
+	registeredTools []RuntimeRegisteredTool
+	summaries       []RuntimeServerSummary
+	cleanedUp       bool
 }
 
 // ConnectRuntime connects to all servers in cfg in parallel (20s per server, 45s overall,

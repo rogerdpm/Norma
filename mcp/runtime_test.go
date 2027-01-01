@@ -40,18 +40,18 @@ type stubTool struct {
 }
 
 type stubServerSpec struct {
-	Handle             string
-	ExpectedToken      string
-	Tools              []stubTool
-	ResponseMode       string // "json" | "sse"
-	RequireSessionID   bool
-	PageSize           int
-	Delay              time.Duration
-	RedirectTo         string
-	StatusOverride     int
-	Revoked            bool
-	DropNextCalls      int
-	InvalidJSONBody    bool
+	Handle           string
+	ExpectedToken    string
+	Tools            []stubTool
+	ResponseMode     string // "json" | "sse"
+	RequireSessionID bool
+	PageSize         int
+	Delay            time.Duration
+	RedirectTo       string
+	StatusOverride   int
+	Revoked          bool
+	DropNextCalls    int
+	InvalidJSONBody  bool
 }
 
 type recordedMCPReq struct {
@@ -999,4 +999,3 @@ func TestRuntimeMCPStreamingSSENoEOFAndJSONRPCValidationAndLargeErrorCap(t *test
 		t.Fatalf("expected huge JSON-RPC error capped at 256 KiB, got len=%d isErr=%v", len(out), isErr)
 	}
 }
-
