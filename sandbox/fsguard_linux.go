@@ -45,6 +45,8 @@ func applyFSGuard(cfg FSGuardConfig) error {
 	}
 	if abi >= 3 {
 		handled |= unix.LANDLOCK_ACCESS_FS_TRUNCATE
+	} else if os.Getenv("NORMA_GIT_FS_REMOUNT_OK") != "1" {
+		return fmt.Errorf("landlock ABI %d cannot restrict truncate without read-only mounts", abi)
 	}
 
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
@@ -77,10 +79,18 @@ func applyFSGuard(cfg FSGuardConfig) error {
 			return nil
 		}
 		seen[clean] = true
-		if _, err := os.Lstat(clean); err != nil {
+		info, err := os.Lstat(clean)
+		if err != nil {
 			return nil
 		}
-		return landlockAllow(int(fd), clean, writeAccess)
+		access := writeAccess
+		if !info.IsDir() {
+			access = uint64(unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_WRITE_FILE | unix.LANDLOCK_ACCESS_FS_READ_FILE)
+			if abi >= 3 {
+				access |= unix.LANDLOCK_ACCESS_FS_TRUNCATE
+			}
+		}
+		return landlockAllow(int(fd), clean, access)
 	}
 	for _, p := range cfg.WritePaths {
 		if err := addWrite(p); err != nil {
