@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -186,6 +187,13 @@ func TestNativeToolsHonorReadOnlyAndDotGitGuards(t *testing.T) {
 	}
 	defer mgr.Cleanup()
 
+	if err := os.WriteFile(filepath.Join(runDir, "workspace.txt"), []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "docs", "GUIDE.md"), filepath.Join(runDir, "api", "alias")); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := mgr.EnableNativeToolGuard(); err != nil {
 		t.Fatalf("EnableNativeToolGuard: %v", err)
 	}
@@ -218,6 +226,13 @@ func TestNativeToolsHonorReadOnlyAndDotGitGuards(t *testing.T) {
 	if r := call("Write", map[string]any{"file_path": "api/.git", "content": "hack"}); !r.IsError {
 		t.Fatal("native Write into .git must fail")
 	}
+	if r := call("Write", map[string]any{"file_path": "api/alias", "content": "hack"}); !r.IsError {
+		t.Fatal("native Write through a symlink into a read-only checkout must fail")
+	}
+	gotAlias, err := os.ReadFile(filepath.Join(runDir, "docs", "GUIDE.md"))
+	if err != nil || string(gotAlias) != "read only docs\n" {
+		t.Fatalf("symlink write mutated read-only file: %q err=%v", gotAlias, err)
+	}
 	if r := call("Write", map[string]any{"file_path": "api/README.md", "content": "fixed\n"}); r.IsError {
 		t.Fatalf("native Write into write checkout should succeed: %v", r)
 	}
@@ -225,43 +240,60 @@ func TestNativeToolsHonorReadOnlyAndDotGitGuards(t *testing.T) {
 	if r := call("Bash", map[string]any{"command": "git -C docs status --short && git -C api status --short"}); r.IsError {
 		t.Fatalf("native Bash git status should succeed: %+v", r)
 	}
-	if r := call("Bash", map[string]any{"command": "printf 'hello api\\nfrom bash\\n' > api/README.md"}); r.IsError {
-		t.Fatalf("native Bash write into write checkout should succeed: %+v", r)
-	}
-	if unshareUserMountAvailable() {
-		if r := call("Bash", map[string]any{"command": "printf hi > notes.txt && cat notes.txt"}); r.IsError {
-			t.Fatalf("native Bash workspace-root write should succeed when read-only mounts are available: %+v", r)
+	if runtime.GOOS == "linux" {
+		if r := call("Bash", map[string]any{"command": "printf 'hello api\\nfrom bash\\n' > api/README.md"}); r.IsError {
+			t.Fatalf("native Bash write into write checkout should succeed: %+v", r)
 		}
-	}
+		if r := call("Bash", map[string]any{"command": "cat workspace.txt"}); r.IsError {
+			t.Fatalf("native Bash should run when the workspace root contains a regular file: %+v", r)
+		}
+		if unshareUserMountAvailable() {
+			if r := call("Bash", map[string]any{"command": "printf hi > notes.txt && cat notes.txt"}); r.IsError {
+				t.Fatalf("native Bash workspace-root write should succeed when read-only mounts are available: %+v", r)
+			}
+			gitfileWrite := call("Bash", map[string]any{"command": "printf broken > api/.git"})
+			if !gitfileWrite.IsError {
+				t.Fatal("native Bash write into a checkout gitfile must fail")
+			}
+			gitfile, err := os.ReadFile(filepath.Join(runDir, "api", ".git"))
+			if err != nil || !strings.HasPrefix(string(gitfile), "gitdir:") {
+				t.Fatalf("checkout gitfile mutated: %q err=%v", gitfile, err)
+			}
+		}
 
-	bashWriteRO := call("Bash", map[string]any{"command": "printf hack > docs/GUIDE.md"})
-	if !bashWriteRO.IsError {
-		t.Fatalf("native Bash write into read-only checkout should fail, got %+v", bashWriteRO)
-	}
-	got, err := os.ReadFile(filepath.Join(runDir, "docs", "GUIDE.md"))
-	if err != nil || string(got) != "read only docs\n" {
-		t.Fatalf("read-only file mutated: %q err=%v", got, err)
-	}
+		bashWriteRO := call("Bash", map[string]any{"command": "printf hack > docs/GUIDE.md"})
+		if !bashWriteRO.IsError {
+			t.Fatalf("native Bash write into read-only checkout should fail, got %+v", bashWriteRO)
+		}
+		got, err := os.ReadFile(filepath.Join(runDir, "docs", "GUIDE.md"))
+		if err != nil || string(got) != "read only docs\n" {
+			t.Fatalf("read-only file mutated: %q err=%v", got, err)
+		}
 
-	gitDir := mgr.GitDir("api")
-	if gitDir == "" {
-		t.Fatal("expected relocated git dir for write repo")
-	}
-	bashWriteGit := call("Bash", map[string]any{"command": "printf hack > " + gitDir + "/config"})
-	if !bashWriteGit.IsError {
-		t.Fatalf("native Bash write into relocated .git internals should fail, got %+v", bashWriteGit)
-	}
-	cfg, err := os.ReadFile(filepath.Join(gitDir, "config"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if bytes.Contains(cfg, []byte("hack")) && !bytes.Contains(cfg, []byte("[core]")) {
-		t.Fatalf("git config was overwritten: %s", cfg)
+		gitDir := mgr.GitDir("api")
+		if gitDir == "" {
+			t.Fatal("expected relocated git dir for write repo")
+		}
+		bashWriteGit := call("Bash", map[string]any{"command": "printf hack > " + gitDir + "/config"})
+		if !bashWriteGit.IsError {
+			t.Fatalf("native Bash write into relocated .git internals should fail, got %+v", bashWriteGit)
+		}
+		cfg, err := os.ReadFile(filepath.Join(gitDir, "config"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(cfg, []byte("hack")) && !bytes.Contains(cfg, []byte("[core]")) {
+			t.Fatalf("git config was overwritten: %s", cfg)
+		}
 	}
 
 	commit := call("Bash", map[string]any{"command": "git -C docs add GUIDE.md && git -C docs commit -m nope"})
 	if !commit.IsError {
 		t.Fatal("native Bash git commit in a read-only checkout must fail")
+	}
+	bypass := call("Bash", map[string]any{"command": "git -c color.ui=false -C docs add GUIDE.md"})
+	if !bypass.IsError {
+		t.Fatal("native Bash git -c ... -C read-only add must fail")
 	}
 	push := call("Bash", map[string]any{"command": "git -C docs push origin HEAD"})
 	if !push.IsError {

@@ -98,7 +98,29 @@ func (t guardedFileTool) checkPath(filePath string, tc *tool.ToolContext) error 
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("path %q escapes the workspace", filePath)
 	}
-	return t.policy.CheckWrite(filepath.ToSlash(rel))
+	if err := t.policy.CheckWrite(filepath.ToSlash(rel)); err != nil {
+		return err
+	}
+	resolvedWork, err := filepath.EvalSymlinks(absWork)
+	if err != nil {
+		resolvedWork = absWork
+	}
+	target := absPath
+	if _, err := os.Lstat(absPath); err != nil {
+		target = filepath.Dir(absPath)
+	}
+	resolvedTarget, err := filepath.EvalSymlinks(target)
+	if err != nil {
+		resolvedTarget = target
+	}
+	if _, err := os.Lstat(absPath); err != nil {
+		resolvedTarget = filepath.Join(resolvedTarget, filepath.Base(absPath))
+	}
+	resolvedRel, err := filepath.Rel(resolvedWork, resolvedTarget)
+	if err != nil || resolvedRel == ".." || strings.HasPrefix(resolvedRel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("path %q escapes the workspace", filePath)
+	}
+	return t.policy.CheckWrite(filepath.ToSlash(resolvedRel))
 }
 
 type guardedBashTool struct {
