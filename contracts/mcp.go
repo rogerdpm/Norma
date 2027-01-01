@@ -105,12 +105,19 @@ func (m *SFMCPConfig) Validate() error {
 	baseOrigin := normalizedOrigin(proxyURL)
 	baseSegments := strings.Split(proxyURL.Path, "/")
 	seenNames := make(map[string]bool, len(m.Servers))
+	seenIDs := make(map[string]bool, len(m.Servers))
+	seenURLs := make(map[string]bool, len(m.Servers))
 
 	for i, s := range m.Servers {
 		pfx := fmt.Sprintf("sf_runtime.mcp.servers[%d]", i)
 		if !mcpServerIDRe.MatchString(s.ID) {
 			return mcpInvalid(pfx + ".id must be 'mcp_' followed by 26 lowercase Crockford base32 characters")
 		}
+		if seenIDs[s.ID] {
+			return mcpInvalid("duplicate server id in sf_runtime.mcp.servers")
+		}
+		seenIDs[s.ID] = true
+
 		if s.Name == "" || len(s.Name) > MaxMCPNameLength || !mcpNameRe.MatchString(s.Name) {
 			return mcpInvalid(pfx + ".name must match ^[a-z0-9]+(?:-[a-z0-9]+)*$ and be <= 64 chars")
 		}
@@ -160,6 +167,11 @@ func (m *SFMCPConfig) Validate() error {
 		if !mcpHandleRe.MatchString(handle) {
 			return mcpInvalid(pfx + ".url handle is invalid")
 		}
+		canonicalURL := baseOrigin + srvURL.Path
+		if seenURLs[canonicalURL] {
+			return mcpInvalid("duplicate server url in sf_runtime.mcp.servers")
+		}
+		seenURLs[canonicalURL] = true
 	}
 	return nil
 }

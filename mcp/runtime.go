@@ -43,7 +43,10 @@ const (
 	runtimeCloseDeleteTimeout        = 3 * time.Second
 )
 
-var mcpHandleRedactRe = regexp.MustCompile(`mcph_[0-9a-hjkmnp-tv-z]{26}`)
+var (
+	mcpHandleRedactRe   = regexp.MustCompile(`mcph_[0-9a-hjkmnp-tv-z]{26}`)
+	mcpOpenAIToolNameRe = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
+)
 
 const runtimeMaxSchemaDepth = 32
 
@@ -415,8 +418,8 @@ func (c *runtimeHTTPClient) postJSONRPC(ctx context.Context, method string, para
 		if err := json.Unmarshal(rawBody, &parsed); err != nil {
 			return nil, &runtimeTransportError{code: "protocol_error", message: "malformed JSON in MCP response"}
 		}
-		if parsed.JSONRPC != "2.0" || parsed.ID != reqID {
-			return nil, &runtimeTransportError{code: "protocol_error", message: "JSON-RPC response version or ID did not match request"}
+		if parsed.JSONRPC != "2.0" || parsed.ID != reqID || !isJSONRPCResponse(parsed) {
+			return nil, &runtimeTransportError{code: "protocol_error", message: "JSON-RPC response version, ID, or payload is invalid"}
 		}
 		rpcResp = &parsed
 	default:
@@ -430,6 +433,10 @@ func (c *runtimeHTTPClient) postJSONRPC(ctx context.Context, method string, para
 		}
 	}
 	return rpcResp.Result, nil
+}
+
+func isJSONRPCResponse(r rpcResponse) bool {
+	return len(r.Result) > 0 || r.Error != nil
 }
 
 func parseRuntimeSSE(body io.Reader, expectedID int) (*rpcResponse, error) {
@@ -449,7 +456,7 @@ func parseRuntimeSSE(body io.Reader, expectedID int) (*rpcResponse, error) {
 		}
 		var single rpcResponse
 		if err := json.Unmarshal([]byte(payload), &single); err == nil {
-			if single.ID == expectedID {
+			if single.ID == expectedID && isJSONRPCResponse(single) {
 				if single.JSONRPC != "2.0" {
 					return nil, &runtimeTransportError{code: "protocol_error", message: "invalid JSON-RPC version in MCP response"}
 				}
@@ -460,7 +467,7 @@ func parseRuntimeSSE(body io.Reader, expectedID int) (*rpcResponse, error) {
 		var batch []rpcResponse
 		if err := json.Unmarshal([]byte(payload), &batch); err == nil {
 			for i := range batch {
-				if batch[i].ID == expectedID {
+				if batch[i].ID == expectedID && isJSONRPCResponse(batch[i]) {
 					if batch[i].JSONRPC != "2.0" {
 						return nil, &runtimeTransportError{code: "protocol_error", message: "invalid JSON-RPC version in MCP response"}
 					}
@@ -516,7 +523,7 @@ func parseRuntimeSSE(body io.Reader, expectedID int) (*rpcResponse, error) {
 	} else if resp != nil {
 		return resp, nil
 	}
-	return nil, &runtimeTransportError{code: "protocol_error", message: "SSE response ended without matching JSON-RPC reply"}
+	return nil, &runtimeTransportError{code: "unavailable", message: "SSE stream closed before matching JSON-RPC reply", dropped: true}
 }
 
 func (c *runtimeHTTPClient) initialize(ctx context.Context) error {
@@ -751,13 +758,19 @@ func ConnectRuntime(
 	}
 	wg.Wait()
 
-	// If parent run context was cancelled, tear down all clients and abort cleanly.
+	// If parent run context was cancelled, tear down all clients concurrently and abort cleanly.
 	if errors.Is(ctx.Err(), context.Canceled) {
+		var closeWG sync.WaitGroup
 		for _, r := range results {
 			if r.client != nil {
-				r.client.close()
+				closeWG.Add(1)
+				go func(cl *runtimeHTTPClient) {
+					defer closeWG.Done()
+					cl.close()
+				}(r.client)
 			}
 		}
+		closeWG.Wait()
 		mgr.Close()
 		return nil, context.Canceled
 	}
@@ -810,11 +823,15 @@ func ConnectRuntime(
 				warnings = append(warnings, "Dropped an upstream tool whose name contained sensitive credentials or handles.")
 				continue
 			}
+			regName := prefix + "__" + rt.Name
+			if !mcpOpenAIToolNameRe.MatchString(regName) {
+				warnings = append(warnings, fmt.Sprintf("Dropped tool %q because its namespaced name does not match ^[a-zA-Z0-9_-]{1,64}$.", regName))
+				continue
+			}
 			if len(mgr.registeredTools) >= opts.MaxToolsPerRun {
 				droppedRunCap++
 				continue
 			}
-			regName := prefix + "__" + rt.Name
 			if _, dup := mgr.toolsByName[regName]; dup {
 				warnings = append(warnings, fmt.Sprintf("Dropped duplicate tool %q (already registered).", regName))
 				continue
@@ -922,13 +939,13 @@ func (m *RuntimeManager) reconnectServer(ctx context.Context, conn *runtimeConne
 	old := conn.client
 	conn.mu.Unlock()
 
-	if old != nil {
-		old.close()
-	}
-
 	m.mu.RLock()
+	cleaned := m.cleanedUp
 	tok := m.sessionToken
 	m.mu.RUnlock()
+	if cleaned {
+		return false
+	}
 
 	fresh := newRuntimeHTTPClient(conn.spec, tok)
 	rCtx, cancel := context.WithTimeout(ctx, m.opts.ServerConnectTimeout)
@@ -937,9 +954,21 @@ func (m *RuntimeManager) reconnectServer(ctx context.Context, conn *runtimeConne
 		fresh.close()
 		return false
 	}
+
+	m.mu.RLock()
+	if m.cleanedUp {
+		m.mu.RUnlock()
+		fresh.close()
+		return false
+	}
 	conn.mu.Lock()
 	conn.client = fresh
 	conn.mu.Unlock()
+	m.mu.RUnlock()
+
+	if old != nil {
+		old.close()
+	}
 	return true
 }
 

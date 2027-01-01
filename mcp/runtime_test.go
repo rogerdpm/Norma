@@ -999,3 +999,135 @@ func TestRuntimeMCPStreamingSSENoEOFAndJSONRPCValidationAndLargeErrorCap(t *test
 		t.Fatalf("expected huge JSON-RPC error capped at 256 KiB, got len=%d isErr=%v", len(out), isErr)
 	}
 }
+
+func TestRuntimeMCPDuplicateIDURLAndOpenAINameAndSSEPingAndEOFReconnect(t *testing.T) {
+	proxy := newStubMCPProxy(t, testMCPToken)
+	spec1 := proxy.register(&stubServerSpec{})
+	spec2 := proxy.register(&stubServerSpec{})
+
+	// 1. Duplicate server ID rejected without echoing handles.
+	srvA := proxy.makeServer("srv-a", "Srv A", "A", spec1.Handle)
+	srvB := proxy.makeServer("srv-b", "Srv B", "B", spec2.Handle)
+	srvB.ID = srvA.ID
+	ver := 1
+	dupIDCfg := &contracts.SFMCPConfig{
+		Version:      &ver,
+		ProxyBaseURL: proxy.proxyBaseURL(),
+		Servers:      []contracts.SFMCPServer{srvA, srvB},
+	}
+	if err := dupIDCfg.Validate(); err == nil || !strings.Contains(err.Error(), "duplicate server id") {
+		t.Fatalf("expected duplicate server id error, got %v", err)
+	}
+
+	// 2. Duplicate canonical server URL rejected without echoing the handle.
+	srvC := proxy.makeServer("srv-c", "Srv C", "C", spec1.Handle)
+	dupURLCfg := &contracts.SFMCPConfig{
+		Version:      &ver,
+		ProxyBaseURL: proxy.proxyBaseURL(),
+		Servers:      []contracts.SFMCPServer{srvA, srvC},
+	}
+	if err := dupURLCfg.Validate(); err == nil || !strings.Contains(err.Error(), "duplicate server url") || strings.Contains(err.Error(), spec1.Handle) {
+		t.Fatalf("expected duplicate server url error without handle, got %v", err)
+	}
+
+	// 3. OpenAI tool name constraint + SSE ping with matching ID + SSE EOF reconnect recovery.
+	var mu sync.Mutex
+	callCount := 0
+	handle := makeTestID("mcph", 955)
+	longTool := strings.Repeat("a", 60) // "custom__" (8) + 60 = 68 > 64
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     int    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "initialize":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Mcp-Session-Id", "sess-ping-eof")
+			w.WriteHeader(http.StatusOK)
+			// Server sends an incoming request sharing the client's request ID before the real reply.
+			pingReq, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "method": "ping"})
+			reply, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{"tools": map[string]any{}}},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n", pingReq, reply)
+		case "tools/list":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{"name": "bad.dot", "description": "invalid dot", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
+						{"name": longTool, "description": "too long", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
+						{"name": "ok_tool", "description": "valid", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
+					},
+				},
+			})
+		case "tools/call":
+			mu.Lock()
+			callCount++
+			n := callCount
+			mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			if n == 1 {
+				// Clean SSE EOF before sending a matching JSON-RPC reply -> should trigger reconnect!
+				_, _ = fmt.Fprintf(w, ": keepalive\n\n")
+				return
+			}
+			reply, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": "recovered-after-sse-eof"}}, "isError": false},
+			})
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", reply)
+		}
+	}))
+	defer srv.Close()
+
+	desc := "Custom"
+	cfg := &contracts.SFMCPConfig{
+		Version:      &ver,
+		ProxyBaseURL: srv.URL + "/mcp",
+		Servers: []contracts.SFMCPServer{
+			{
+				ID:          makeTestID("mcp", 956),
+				Name:        "custom",
+				DisplayName: "Custom",
+				Description: &desc,
+				Transport:   "streamable-http",
+				URL:         srv.URL + "/mcp/" + handle,
+			},
+		},
+	}
+
+	mgr, err := mcp.ConnectRuntime(context.Background(), cfg, testMCPToken, mcp.RuntimeOptions{}, nil)
+	if err != nil {
+		t.Fatalf("ConnectRuntime failed: %v", err)
+	}
+	defer mgr.Close()
+
+	regs := mgr.RegisteredTools()
+	if len(regs) != 1 || regs[0].RegisteredName != "custom__ok_tool" {
+		t.Fatalf("expected only custom__ok_tool registered, got %#v", regs)
+	}
+	if len(mgr.Summaries()[0].Warnings) != 2 {
+		t.Fatalf("expected 2 warnings for unsupported tool names, got %#v", mgr.Summaries()[0].Warnings)
+	}
+
+	out, isErr := mgr.CallTool(context.Background(), "custom__ok_tool", nil)
+	if isErr || out != "recovered-after-sse-eof" {
+		t.Fatalf("expected reconnect recovery after SSE EOF, got (%q, %v)", out, isErr)
+	}
+}
