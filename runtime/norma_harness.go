@@ -277,7 +277,7 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 		systemSegs = append(systemSegs, gitops.SystemPromptSection(gitMgr.Repos()))
 	}
 	if runtimeMCP != nil {
-		if mcpSection := mcp.RuntimeSystemPromptSection(runtimeMCP.ConnectedServers()); mcpSection != "" {
+		if mcpSection := mcp.RuntimeSystemPromptSection(runtimeMCP.ConnectedServers(), sessionToken); mcpSection != "" {
 			systemSegs = append(systemSegs, mcpSection)
 		}
 	}

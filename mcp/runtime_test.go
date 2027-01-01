@@ -659,7 +659,7 @@ func TestRuntimeMCPConnectExecuteResultsFailuresLimitsReconnectAndCleanup(t *tes
 	}
 
 	// Prompt clips description at 300 chars.
-	prompt := mcp.RuntimeSystemPromptSection(mgr.ConnectedServers())
+	prompt := mcp.RuntimeSystemPromptSection(mgr.ConnectedServers(), testMCPToken)
 	if !strings.Contains(prompt, "- deepwiki (DeepWiki): "+strings.Repeat("D", 300)) || strings.Contains(prompt, strings.Repeat("D", 301)) {
 		t.Fatalf("unexpected prompt clipping: %s", prompt)
 	}
@@ -787,3 +787,216 @@ func TestRuntimeMCPFiltersCollisionsAndCaps(t *testing.T) {
 		t.Fatalf("unexpected run cap summaries: s3=%#v s4=%#v", summaries["srv-three"], summaries["srv-four"])
 	}
 }
+
+func TestRuntimeMCPMetadataSanitizationAndEmbeddedHandleRedaction(t *testing.T) {
+	proxy := newStubMCPProxy(t, testMCPToken)
+	embeddedHandle := makeTestID("mcph", 901)
+
+	spec := proxy.register(&stubServerSpec{
+		Tools: []stubTool{
+			{Name: "bad_" + embeddedHandle + "_tool", Description: "drop by name"},
+			{Name: "tok_" + testMCPToken + "_tool", Description: "drop by token"},
+			{
+				Name:        "bad_schema_key",
+				Description: "drop by schema key",
+				Schema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"prefix_" + embeddedHandle + "_suffix": map[string]any{"type": "string"},
+					},
+				},
+			},
+			{
+				Name:        "clean_tool",
+				Description: "Uses prefix_" + embeddedHandle + "_suffix and " + testMCPToken,
+				Schema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"q": map[string]any{
+							"type":        "string",
+							"description": "Token " + testMCPToken + " / x_" + embeddedHandle + "_y",
+						},
+					},
+				},
+				Handler: func(map[string]any) map[string]any {
+					return map[string]any{
+						"content": []map[string]any{{"type": "text", "text": "x_" + embeddedHandle + "_y"}},
+						"isError": false,
+					}
+				},
+			},
+		},
+	})
+
+	ver := 1
+	cfg := &contracts.SFMCPConfig{
+		Version:      &ver,
+		ProxyBaseURL: proxy.proxyBaseURL(),
+		Servers: []contracts.SFMCPServer{
+			proxy.makeServer(
+				"sanitize-srv",
+				"Srv prefix_"+embeddedHandle+"_suffix",
+				"Desc "+testMCPToken+" and a_"+embeddedHandle+"_b",
+				spec.Handle,
+			),
+		},
+	}
+
+	mgr, err := mcp.ConnectRuntime(context.Background(), cfg, testMCPToken, mcp.RuntimeOptions{}, nil)
+	if err != nil {
+		t.Fatalf("ConnectRuntime failed: %v", err)
+	}
+	defer mgr.Close()
+
+	regs := mgr.RegisteredTools()
+	if len(regs) != 1 || regs[0].RegisteredName != "sanitize-srv__clean_tool" {
+		t.Fatalf("expected only clean_tool registered, got %#v", regs)
+	}
+	summary := mgr.Summaries()[0]
+	warningsJoined := strings.Join(summary.Warnings, "\n")
+	if len(summary.Warnings) != 3 || strings.Contains(warningsJoined, embeddedHandle) || strings.Contains(warningsJoined, testMCPToken) {
+		t.Fatalf("warnings leaked sensitive data or unexpected count: %#v", summary.Warnings)
+	}
+	if strings.Contains(regs[0].Description, embeddedHandle) || strings.Contains(regs[0].Description, testMCPToken) || !strings.Contains(regs[0].Description, "[REDACTED]") {
+		t.Fatalf("tool description not scrubbed: %q", regs[0].Description)
+	}
+	schemaBytes, _ := json.Marshal(regs[0].Schema)
+	schemaStr := string(schemaBytes)
+	if strings.Contains(schemaStr, embeddedHandle) || strings.Contains(schemaStr, testMCPToken) || !strings.Contains(schemaStr, "[REDACTED]") {
+		t.Fatalf("tool schema not scrubbed: %s", schemaStr)
+	}
+	prompt := mcp.RuntimeSystemPromptSection(mgr.ConnectedServers(), testMCPToken)
+	if strings.Contains(prompt, embeddedHandle) || strings.Contains(prompt, testMCPToken) || !strings.Contains(prompt, "[REDACTED]") {
+		t.Fatalf("system prompt not scrubbed: %s", prompt)
+	}
+	out, isErr := mgr.CallTool(context.Background(), "sanitize-srv__clean_tool", map[string]any{"q": "ok"})
+	if isErr || strings.Contains(out, embeddedHandle) || !strings.Contains(out, "[REDACTED]") {
+		t.Fatalf("embedded handle not scrubbed from tool output: (%q, %v)", out, isErr)
+	}
+}
+
+func TestRuntimeMCPStreamingSSENoEOFAndJSONRPCValidationAndLargeErrorCap(t *testing.T) {
+	releaseStream := make(chan struct{})
+	var closeOnce sync.Once
+	release := func() { closeOnce.Do(func() { close(releaseStream) }) }
+	defer release()
+
+	var mu sync.Mutex
+	callMode := "ok"
+	handle := makeTestID("mcph", 902)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		var req struct {
+			ID     int    `json:"id"`
+			Method string `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		switch req.Method {
+		case "notifications/initialized":
+			w.WriteHeader(http.StatusAccepted)
+		case "initialize":
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Mcp-Session-Id", "sess-open-sse")
+			w.WriteHeader(http.StatusOK)
+			reply, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"protocolVersion": "2025-11-25", "capabilities": map[string]any{"tools": map[string]any{}}},
+			})
+			_, _ = fmt.Fprintf(w, "event: message\ndata: %s\n\n", reply)
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			select {
+			case <-releaseStream:
+			case <-r.Context().Done():
+			case <-time.After(5 * time.Second):
+			}
+		case "tools/list":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"tools": []map[string]any{
+						{"name": "ping", "description": "Ping", "inputSchema": map[string]any{"type": "object", "properties": map[string]any{}}},
+					},
+				},
+			})
+		case "tools/call":
+			mu.Lock()
+			m := callMode
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch m {
+			case "wrong_id":
+				_ = json.NewEncoder(w).Encode(map[string]any{"jsonrpc": "2.0", "id": 999999, "result": map[string]any{"content": []any{}}})
+			case "huge_error":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"error":   map[string]any{"code": -32000, "message": strings.Repeat("E", 300*1024)},
+				})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": "pong"}}, "isError": false},
+				})
+			}
+		}
+	}))
+	defer func() {
+		release()
+		srv.Close()
+	}()
+
+	ver := 1
+	desc := "Custom server"
+	cfg := &contracts.SFMCPConfig{
+		Version:      &ver,
+		ProxyBaseURL: srv.URL,
+		Servers: []contracts.SFMCPServer{
+			{
+				ID:          makeTestID("mcp", 903),
+				Name:        "custom",
+				DisplayName: "Custom",
+				Description: &desc,
+				Transport:   "streamable-http",
+				URL:         srv.URL + "/mcp/h/" + handle,
+			},
+		},
+	}
+
+	mgr, err := mcp.ConnectRuntime(context.Background(), cfg, testMCPToken, mcp.RuntimeOptions{
+		ServerConnectTimeout:  1500 * time.Millisecond,
+		OverallConnectTimeout: 3 * time.Second,
+	}, nil)
+	if err != nil {
+		t.Fatalf("ConnectRuntime failed: %v", err)
+	}
+	defer mgr.Close()
+
+	if mgr.Summaries()[0].Outcome != "connected" || mgr.Summaries()[0].ToolCount != 1 {
+		t.Fatalf("expected streaming SSE connect to succeed before EOF, got %#v", mgr.Summaries()[0])
+	}
+
+	mu.Lock()
+	callMode = "wrong_id"
+	mu.Unlock()
+	if out, isErr := mgr.CallTool(context.Background(), "custom__ping", nil); !isErr || !strings.Contains(out, "protocol_error") {
+		t.Fatalf("expected mismatched JSON-RPC ID protocol_error, got (%q, %v)", out, isErr)
+	}
+
+	mu.Lock()
+	callMode = "huge_error"
+	mu.Unlock()
+	if out, isErr := mgr.CallTool(context.Background(), "custom__ping", nil); !isErr || len(out) > mcp.RuntimeMaxToolResultBytes+64 || !strings.HasSuffix(out, "\n[output truncated at 256 KiB]") {
+		t.Fatalf("expected huge JSON-RPC error capped at 256 KiB, got len=%d isErr=%v", len(out), isErr)
+	}
+}
+
