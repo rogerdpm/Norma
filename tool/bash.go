@@ -161,6 +161,7 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 	if tc != nil {
 		cmd.Dir = tc.WorkingDir
 		cmd.Env = withEnv(tc.Env)
+		applyGitFSGuard(cmd, tc.Env)
 	} else {
 		cmd.Env = withEnv(nil)
 	}

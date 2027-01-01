@@ -189,7 +189,20 @@ func (h *NormaHarness) execute(ctx context.Context, prov llm.Provider, task cont
 	// Assemble tools: workspace-confined file tools by default (or native Norma tools if opted in).
 	var tools []tool.CoreTool
 	if h.cfg.EnableNativeBashTools {
-		tools = append(tools, tool.DefaultTools()...)
+		if gitMgr != nil {
+			if err := gitMgr.EnableNativeToolGuard(); err != nil {
+				gitMgr.Cleanup()
+				evCh <- contracts.HarnessEvent{Kind: contracts.EventError, ErrorMsg: observability.TruncateRedacted("git_checkout_failed: native tool guard: "+err.Error(), 2048, sessionToken), Category: "git_checkout_failed"}
+				return
+			}
+			guard := gitMgr.NativeGuard()
+			tools = append(tools, sandbox.NativeToolsForGitRun(task.WorkingDir, sandbox.FileWritePolicy{
+				BlockDotGit:  true,
+				ReadOnlyDirs: gitMgr.ReadOnlyDirs(),
+			}, sandbox.FSGuard{ConfigPath: guard.ConfigPath, BinDir: guard.BinDir, TmpDir: guard.TmpDir})...)
+		} else {
+			tools = append(tools, tool.DefaultTools()...)
+		}
 	} else if task.WorkingDir != "" {
 		if gitMgr != nil {
 			tools = append(tools, sandbox.ConfinedToolsWithPolicy(task.WorkingDir, sandbox.FileWritePolicy{

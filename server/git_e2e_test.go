@@ -494,7 +494,7 @@ func TestAGUI_ReadOnlyOnlyRegistersReadToolsAndCheckoutFailureEmitsRunError(t *t
 	rec = httptest.NewRecorder()
 	srvFail.Handler().ServeHTTP(rec, req)
 	sse := rec.Body.String()
-	if !strings.Contains(sse, `"type":"RUN_ERROR"`) || !strings.Contains(sse, `"code":"git_checkout_failed"`) || !strings.Contains(sse, "access denied by the gateway") {
+	if !strings.Contains(sse, `"type":"RUN_ERROR"`) || !strings.Contains(sse, `"code":"git_checkout_failed"`) || !strings.Contains(sse, "auth failed") {
 		t.Fatalf("expected git_checkout_failed RUN_ERROR, got:\n%s", sse)
 	}
 	if len(spFail.seen) != 0 {

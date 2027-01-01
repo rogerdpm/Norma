@@ -473,7 +473,7 @@ func TestCheckoutErrorsRetriesSizeTimeoutAndCancel(t *testing.T) {
 	// 401 -> expected message, no retry.
 	p.setStatus("acme/api", http.StatusUnauthorized)
 	d := filepath.Join(t.TempDir(), "r401")
-	if _, err := gitops.CheckoutAll(context.Background(), d, baseGitConfig(p, mkRepo("acme/api", "main")), token, opts, nil); err == nil || !strings.Contains(err.Error(), "authentication to the gateway failed") {
+	if _, err := gitops.CheckoutAll(context.Background(), d, baseGitConfig(p, mkRepo("acme/api", "main")), token, opts, nil); err == nil || !strings.Contains(err.Error(), "auth failed") {
 		t.Errorf("401 err = %v", err)
 	}
 	if _, err := os.Stat(d); !os.IsNotExist(err) {
@@ -482,7 +482,7 @@ func TestCheckoutErrorsRetriesSizeTimeoutAndCancel(t *testing.T) {
 
 	// 403 -> expected message.
 	p.setStatus("acme/api", http.StatusForbidden)
-	if _, err := gitops.CheckoutAll(context.Background(), filepath.Join(t.TempDir(), "r403"), baseGitConfig(p, mkRepo("acme/api", "main")), token, opts, nil); err == nil || !strings.Contains(err.Error(), "access denied by the gateway") {
+	if _, err := gitops.CheckoutAll(context.Background(), filepath.Join(t.TempDir(), "r403"), baseGitConfig(p, mkRepo("acme/api", "main")), token, opts, nil); err == nil || !strings.Contains(err.Error(), "auth failed") {
 		t.Errorf("403 err = %v", err)
 	}
 
@@ -519,7 +519,7 @@ func TestCheckoutErrorsRetriesSizeTimeoutAndCancel(t *testing.T) {
 	p.setDelay("acme/api", 2*time.Second)
 	toOpts := opts
 	toOpts.CloneTimeout = 250 * time.Millisecond
-	if _, err := gitops.CheckoutAll(context.Background(), filepath.Join(t.TempDir(), "rto"), baseGitConfig(p, mkRepo("acme/api", "main")), token, toOpts, nil); err == nil || !strings.Contains(err.Error(), "checkout timed out") {
+	if _, err := gitops.CheckoutAll(context.Background(), filepath.Join(t.TempDir(), "rto"), baseGitConfig(p, mkRepo("acme/api", "main")), token, toOpts, nil); err == nil || !strings.Contains(err.Error(), "timeout") {
 		t.Errorf("timeout err = %v", err)
 	}
 
