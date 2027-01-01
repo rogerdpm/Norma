@@ -83,6 +83,9 @@ func applyFSGuard(cfg FSGuardConfig) error {
 		if err != nil {
 			return nil
 		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
 		access := writeAccess
 		if !info.IsDir() {
 			access = uint64(unix.LANDLOCK_ACCESS_FS_EXECUTE | unix.LANDLOCK_ACCESS_FS_WRITE_FILE | unix.LANDLOCK_ACCESS_FS_READ_FILE)
@@ -130,7 +133,7 @@ func dropFSGuardCaps() error {
 }
 
 func landlockAllow(rulesetFD int, path string, access uint64) error {
-	parent, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	parent, err := unix.Open(path, unix.O_PATH|unix.O_CLOEXEC|unix.O_NOFOLLOW, 0)
 	if err != nil {
 		return fmt.Errorf("open %s: %w", path, err)
 	}

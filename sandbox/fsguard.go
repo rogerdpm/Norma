@@ -103,20 +103,13 @@ func (t guardedFileTool) checkPath(filePath string, tc *tool.ToolContext) (strin
 	if err := t.policy.CheckWrite(filepath.ToSlash(rel)); err != nil {
 		return "", err
 	}
-	resolvedWork, err := filepath.EvalSymlinks(absWork)
+	resolvedWork, err := resolveWritePath(absWork)
 	if err != nil {
 		resolvedWork = absWork
 	}
-	target := absPath
-	if _, err := os.Lstat(absPath); err != nil {
-		target = filepath.Dir(absPath)
-	}
-	resolvedTarget, err := filepath.EvalSymlinks(target)
+	resolvedTarget, err := resolveWritePath(absPath)
 	if err != nil {
-		resolvedTarget = target
-	}
-	if _, err := os.Lstat(absPath); err != nil {
-		resolvedTarget = filepath.Join(resolvedTarget, filepath.Base(absPath))
+		return "", fmt.Errorf("path %q could not be resolved", filePath)
 	}
 	resolvedRel, err := filepath.Rel(resolvedWork, resolvedTarget)
 	if err != nil || resolvedRel == ".." || strings.HasPrefix(resolvedRel, ".."+string(filepath.Separator)) {
@@ -126,6 +119,58 @@ func (t guardedFileTool) checkPath(filePath string, tc *tool.ToolContext) (strin
 		return "", err
 	}
 	return resolvedTarget, nil
+}
+
+// resolveWritePath walks path component by component, following every symlink
+// including dangling ones, and appends any missing suffix to the resolved prefix.
+func resolveWritePath(path string) (string, error) {
+	return resolveWritePathDepth(path, 0)
+}
+
+func resolveWritePathDepth(path string, depth int) (string, error) {
+	if depth > 40 {
+		return "", fmt.Errorf("too many symlink levels")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	vol := filepath.VolumeName(abs)
+	rest := strings.TrimPrefix(abs, vol)
+	sep := string(filepath.Separator)
+	parts := strings.Split(strings.TrimPrefix(rest, sep), sep)
+	current := vol + sep
+	if current == "" {
+		current = sep
+	}
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		next := filepath.Join(current, part)
+		info, err := os.Lstat(next)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return filepath.Join(append([]string{current}, parts[i:]...)...), nil
+			}
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			link, err := os.Readlink(next)
+			if err != nil {
+				return "", err
+			}
+			if !filepath.IsAbs(link) {
+				link = filepath.Join(current, link)
+			}
+			if i+1 < len(parts) {
+				link = filepath.Join(append([]string{link}, parts[i+1:]...)...)
+			}
+			return resolveWritePathDepth(link, depth+1)
+		}
+		current = next
+	}
+	return current, nil
 }
 
 func rewriteFilePath(input json.RawMessage, resolved string) json.RawMessage {

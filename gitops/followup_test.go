@@ -194,6 +194,15 @@ func TestNativeToolsHonorReadOnlyAndDotGitGuards(t *testing.T) {
 	if err := os.Symlink(filepath.Join("..", "docs", "GUIDE.md"), filepath.Join(runDir, "api", "alias")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink(filepath.Join("..", "docs", "dangling.txt"), filepath.Join(runDir, "api", "dangling")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("..", "docs"), filepath.Join(runDir, "api", "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join("docs", "GUIDE.md"), filepath.Join(runDir, "root-alias")); err != nil {
+		t.Fatal(err)
+	}
 
 	if err := mgr.EnableNativeToolGuard(); err != nil {
 		t.Fatalf("EnableNativeToolGuard: %v", err)
@@ -241,11 +250,32 @@ func TestNativeToolsHonorReadOnlyAndDotGitGuards(t *testing.T) {
 	if err != nil || string(gotAlias) != "read only docs\n" {
 		t.Fatalf("symlink write mutated read-only file: %q err=%v", gotAlias, err)
 	}
+	if r := call("Write", map[string]any{"file_path": "api/dangling", "content": "hack"}); !r.IsError {
+		t.Fatal("native Write through a dangling symlink into a read-only checkout must fail")
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "docs", "dangling.txt")); !os.IsNotExist(err) {
+		t.Fatal("dangling symlink write created a read-only file")
+	}
+	if r := call("Write", map[string]any{"file_path": "api/link/new/sub/file.txt", "content": "hack"}); !r.IsError {
+		t.Fatal("native Write through a directory symlink into a read-only checkout must fail")
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "docs", "new", "sub", "file.txt")); !os.IsNotExist(err) {
+		t.Fatal("nested symlink write created a read-only file")
+	}
 	if r := call("Write", map[string]any{"file_path": "api/README.md", "content": "fixed\n"}); r.IsError {
 		t.Fatalf("native Write into write checkout should succeed: %v", r)
 	}
 
 	if runtime.GOOS != "linux" {
+		refused := call("Bash", map[string]any{"command": "printf hack > docs/GUIDE.md"})
+		if !refused.IsError {
+			t.Fatal("native Bash must be refused when the filesystem guard cannot enforce")
+		}
+		got, err := os.ReadFile(filepath.Join(runDir, "docs", "GUIDE.md"))
+		if err != nil || string(got) != "read only docs\n" {
+			t.Fatalf("read-only file mutated: %q err=%v", got, err)
+		}
+	} else if r := call("Bash", map[string]any{"command": "true"}); r.IsError {
 		refused := call("Bash", map[string]any{"command": "printf hack > docs/GUIDE.md"})
 		if !refused.IsError {
 			t.Fatal("native Bash must be refused when the filesystem guard cannot enforce")
@@ -318,6 +348,22 @@ func TestNativeToolsHonorReadOnlyAndDotGitGuards(t *testing.T) {
 		gitDirBypass := call("Bash", map[string]any{"command": "git --git-dir " + mgr.GitDir("docs") + " --work-tree docs add GUIDE.md"})
 		if !gitDirBypass.IsError {
 			t.Fatal("native Bash git --git-dir read-only add must fail")
+		}
+		cwdWorkTree := call("Bash", map[string]any{"command": "git -C docs --work-tree . add GUIDE.md"})
+		if !cwdWorkTree.IsError {
+			t.Fatal("native Bash git -C docs --work-tree . add must fail")
+		}
+		relGitDir := call("Bash", map[string]any{"command": "git -C docs --git-dir .git add GUIDE.md"})
+		if !relGitDir.IsError {
+			t.Fatal("native Bash git -C docs --git-dir .git add must fail")
+		}
+		rootAlias := call("Bash", map[string]any{"command": "printf hack > root-alias"})
+		if !rootAlias.IsError {
+			t.Fatal("native Bash write through a workspace-root symlink into a read-only file must fail")
+		}
+		gotRoot, err := os.ReadFile(filepath.Join(runDir, "docs", "GUIDE.md"))
+		if err != nil || string(gotRoot) != "read only docs\n" {
+			t.Fatalf("workspace-root symlink write mutated read-only file: %q err=%v", gotRoot, err)
 		}
 		push := call("Bash", map[string]any{"command": "git -C docs push origin HEAD"})
 		if !push.IsError {
